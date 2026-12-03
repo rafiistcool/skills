@@ -1,0 +1,11 @@
+{
+  "name": "rafi-skills",
+  "owner": { "name": "Rafael Till" },
+  "plugins": [
+    {
+      "name": "rafi",
+      "source": "./",
+      "description": "My agent skills: my own, and ones picked from other people's collections."
+    }
+  ]
+}
