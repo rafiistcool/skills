@@ -1,8 +1,0 @@
-{
-  "name": "rafi",
-  "version": "0.1.0",
-  "description": "My agent skills: my own, and ones picked from other people's collections.",
-  "author": { "name": "Rafael Till" },
-  "repository": "https://github.com/rafiistcool/skills",
-  "license": "MIT"
-}
