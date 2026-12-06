@@ -1,34 +1,33 @@
-# skills
+# rafistack
 
-My agent skills, public. One repo serves every agent: Claude Code installs it as the
-plugin `rafi` from the marketplace `rafi-skills` (through my claude.ai account, so
-cloud sessions get it too); Antigravity gets each folder under `skills/` linked into
-`~/.gemini/config/skills` by `~/claude-setup/update.sh`.
+Multi-harness plugin repository (`rafistack` / **Rafi Stack**) targeting **Antigravity**, **Claude Code**, and **Codex**.
 
 ## Layout
 
-- `skills/<name>/SKILL.md` is a skill. Frontmatter needs `name` (same as the folder,
-  lowercase with hyphens) and `description` (what it does and when to use it).
-  Longer material goes into files next to it that `SKILL.md` links to.
-- Write skills so they work in every agent: no Claude-only tool names or plugin
-  features without saying what to do elsewhere.
-- A skill copied from someone else gets a `SOURCE.md` in its folder (repo, commit,
-  license, what I changed), and the license text if theirs asks for it.
+- `plugins/rafistack/skills/<name>/SKILL.md` — flat skills directory (required because `pstack` skills cross-reference each other via relative paths).
+- `plugins/rafistack/agents/` — subagent definitions for Claude Code (excluded from Antigravity installs by `installer/lib/harnesses.mjs` to avoid Antigravity's 4x quota rate on plugin agents).
+- `plugins/rafistack/hooks/` and `plugins/rafistack/hooks.json` — `SessionStart` routing hooks for Antigravity, Claude Code, and Codex.
+- `sources.json` — tracks every skill's upstream repository, pinned commit hash, and `modified` boolean (`false` while unmodified from upstream, `true` once customized).
+- `tools/build-check.mjs` — zero-dependency Node (>= 20) validator for manifests, versions, licenses, `sources.json`, skill links, prose paths, and Antigravity strict validation.
+- `installer/bin/rafistack-install.mjs` — per-harness installer (`--only agy`, `--only claude`, `--only codex`, `--dry-run`).
 
 ## Checks
 
-- `claude plugin validate .`
-- Try a skill before pushing: `claude --plugin-dir .` loads this checkout as the
-  plugin. Antigravity reads the linked folders directly, so it sees edits at once.
+Run before committing any change:
 
-## Releases
+```bash
+node tools/build-check.mjs
+```
 
-Claude Code only updates an installed plugin when `version` in
-`.claude-plugin/plugin.json` changes. To release: bump it, commit, tag `vX.Y.Z`, push
-with `--tags`.
+When bumping `VERSION`, sync all manifests with:
 
-## Gotchas
+```bash
+node tools/build-check.mjs --stamp-versions
+```
 
-- Forgejo is the source; `github.com/rafiistcool/skills` is a push mirror and what
-  other people and my claude.ai account install from. Never push to GitHub.
-- A new folder under `skills/` only reaches Antigravity after `update.sh` ran.
+## Rules
+
+- Keep all skill texts, playbooks, scripts, and repository documentation in **English** (except `SPEC.md`, which is maintained in German as written).
+- When modifying any vendored skill under `plugins/rafistack/skills/`, flip `"modified": true` for that skill in `sources.json`.
+- Never remove or alter upstream MIT license/notice files (`LICENSE-PSTACK`, `LICENSE-PSTACK-CLAUDE`, `LICENSE-MATT-POCOCK`, `LICENSE-cursor-team-kit`, `LICENSE-thermos`, `NOTICE.md`, `NOTICE-skills.md`).
+- Forgejo (`origin`) is the canonical source; `github.com/rafiistcool/skills` is a push mirror. Never push directly to GitHub.

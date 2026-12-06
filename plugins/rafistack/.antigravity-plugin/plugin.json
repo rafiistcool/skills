@@ -1,8 +1,8 @@
 {
-  "name": "pstack",
-  "version": "0.9.174",
-  "description": "If you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence. Ported from cursor/plugins/pstack to Antigravity. Original pstack by Lauren Tan (poteto).",
-  "author": "Michael Denyer",
+  "name": "rafistack",
+  "version": "0.1.0",
+  "description": "Rafi Stack bundles the pstack execution stack, selected Matt Pocock planning skills, and autonomous orchestration for Antigravity, Claude Code, and Codex.",
+  "author": "Rafael Till",
   "logo": "assets/pstack-icon.png",
-  "repository": "https://github.com/michael-denyer/pstack-claude"
+  "repository": "https://github.com/rafiistcool/skills"
 }

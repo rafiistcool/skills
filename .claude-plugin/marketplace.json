@@ -1,16 +1,15 @@
 {
-  "name": "pstack-claude",
+  "name": "rafistack",
   "owner": {
-    "name": "Michael Denyer",
-    "url": "https://github.com/michael-denyer"
+    "name": "Rafael Till"
   },
-  "description": "Claude Code port of poteto's pstack. Rigorous agent workflows with Cursor primitives translated to Claude Code equivalents.",
+  "description": "Rafi Stack — vendored pstack workflows, selected Matt Pocock planning skills, and autonomous orchestration for Antigravity, Claude Code, and Codex.",
   "plugins": [
     {
-      "name": "pstack",
-      "source": "./plugins/pstack",
-      "description": "If you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence. Original pstack by Lauren Tan (poteto).",
-      "version": "0.9.174"
+      "name": "rafistack",
+      "source": "./plugins/rafistack",
+      "description": "Rafi Stack bundles the pstack execution stack, Matt Pocock planning skills, and autonomous Linear queue tooling for Antigravity, Claude Code, and Codex.",
+      "version": "0.1.0"
     }
   ]
 }

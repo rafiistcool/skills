@@ -13,26 +13,31 @@ const entryExists = (path) => {
   }
 };
 
-// The tarball carries installer/plugin; a repo checkout or the tag tarball
-// carries plugins/pstack beside installer/.
+export function repoRootDir() {
+  const candidate = join(installerRoot, "..");
+  if (existsSync(join(candidate, "plugins", "rafistack", ".claude-plugin", "plugin.json"))) {
+    return candidate;
+  }
+  return null;
+}
+
+// The tarball carries installer/plugin; a repo checkout carries plugins/rafistack beside installer/.
 export function bundledPluginSource() {
-  for (const dir of [join(installerRoot, "plugin"), join(installerRoot, "..", "plugins", "pstack")]) {
+  for (const dir of [join(installerRoot, "plugin"), join(installerRoot, "..", "plugins", "rafistack")]) {
     if (existsSync(join(dir, ".claude-plugin", "plugin.json"))) return dir;
   }
-  throw new Error("bundled pstack plugin not found next to this installer");
+  throw new Error("bundled rafistack plugin not found next to this installer");
 }
 
 export const stableDir = ({ home, env }) =>
-  join(env.XDG_DATA_HOME || join(home, ".local", "share"), "open-pstack", "pstack");
+  join(env.XDG_DATA_HOME || join(home, ".local", "share"), "rafistack", "rafistack");
 
 // Filter for cpSync from `root`: judge the path below root, because root itself
 // sits under node_modules when the installer runs from an npm install.
 export const withoutNodeModules = (root) => (src) =>
   !relative(root, src).split(sep).includes("node_modules");
 
-// A scratch directory is named .pstack-stage-<pid>-<destination name>-XXXXXX,
-// so a later run can tell whose it is. 0.9.173 named it .pstack-stage-XXXXXX.
-const SCRATCH_NAME = /^\.pstack-stage-(?:(\d+)-(.+)-)?[A-Za-z0-9]{6}$/;
+const SCRATCH_NAME = /^\.rafistack-stage-(?:(\d+)-(.+)-)?[A-Za-z0-9]{6}$/;
 
 const running = (pid) => {
   try {
@@ -44,20 +49,23 @@ const running = (pid) => {
 };
 
 // Copy into a scratch directory beside the destination, then swap, so a rerun
-// converges and a crash leaves the previous copy whole. The scratch directory
-// holds the fresh and old copies one level down, so its own root carries no
-// manifest: a harness that loads every directory in the destination's parent
-// (Vibe does) never reads a leftover from an interrupted run as a second
-// pstack. `exclude` names top-level entries only, so a nested
-// directory of the same name is still copied. `add` copies entries from the
-// source into the fresh copy after it, which is how a runtime whose manifest
-// must sit at the plugin root gets one. Returns the warnings from removing the
-// scratch directories earlier runs left.
+// converges and a crash leaves the previous copy whole. `exclude` accepts either
+// top-level names (e.g. "agents") or posix relative paths (e.g. "hooks/hooks.json").
 export function stagePlugin(source, dest, { exclude = [], add = [] } = {}) {
   const keep = withoutNodeModules(source);
-  const filter = (src) => keep(src) && !exclude.includes(relative(source, src).split(sep)[0]);
+  const topExcludes = new Set(exclude.filter((e) => !e.includes("/")));
+  const pathExcludes = exclude.filter((e) => e.includes("/"));
+  const filter = (src) => {
+    if (!keep(src)) return false;
+    const relPosix = relative(source, src).split(sep).join("/");
+    if (!relPosix) return true;
+    const top = relPosix.split("/")[0];
+    if (topExcludes.has(top)) return false;
+    if (pathExcludes.some((ex) => relPosix === ex || relPosix.startsWith(`${ex}/`))) return false;
+    return true;
+  };
   mkdirSync(dirname(dest), { recursive: true });
-  const scratch = mkdtempSync(join(dirname(dest), `.pstack-stage-${process.pid}-${basename(dest)}-`));
+  const scratch = mkdtempSync(join(dirname(dest), `.rafistack-stage-${process.pid}-${basename(dest)}-`));
   const fresh = join(scratch, "new");
   const old = join(scratch, "old");
   try {
@@ -73,19 +81,11 @@ export function stagePlugin(source, dest, { exclude = [], add = [] } = {}) {
     if (!entryExists(dest) && entryExists(old)) renameSync(old, dest);
     throw error;
   } finally {
-    // When neither rename put a copy back at dest, the old copy is the only one left.
     if (entryExists(dest) || !entryExists(old)) rmSync(scratch, { recursive: true, force: true });
   }
   return removeEarlierScratch(dest);
 }
 
-// A killed run leaves its scratch directory beside dest, and a run whose
-// renames both failed leaves one holding the old copy. Once dest holds a fresh
-// copy, neither is needed. A directory whose run is still going stays, since
-// that run is still copying into it, and so does one that belongs to another
-// destination in the same folder. 0.9.173's names carry neither fact, so any
-// run removes them. A directory that cannot be listed or removed gives a
-// warning, not an error, so it never fails an install that worked.
 function removeEarlierScratch(dest) {
   const parent = dirname(dest);
   let names;

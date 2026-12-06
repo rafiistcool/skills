@@ -1,14 +1,14 @@
 {
-  "name": "pstack-claude",
+  "name": "rafistack",
   "interface": {
-    "displayName": "pstack"
+    "displayName": "Rafi Stack"
   },
   "plugins": [
     {
-      "name": "pstack",
+      "name": "rafistack",
       "source": {
         "source": "local",
-        "path": "./plugins/pstack"
+        "path": "./plugins/rafistack"
       },
       "policy": {
         "installation": "AVAILABLE",

@@ -8,7 +8,7 @@ import { withoutNodeModules } from "../lib/bundle.mjs";
 
 const installer = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repo = join(installer, "..");
-const pluginSource = join(repo, "plugins", "pstack");
+const pluginSource = join(repo, "plugins", "rafistack");
 
 rmSync(join(installer, "plugin"), { recursive: true, force: true });
 mkdirSync(join(installer, "plugin"), { recursive: true });
@@ -18,6 +18,9 @@ cpSync(pluginSource, join(installer, "plugin"), {
 });
 for (const name of [
   "LICENSE",
+  "LICENSE-PSTACK",
+  "LICENSE-PSTACK-CLAUDE",
+  "LICENSE-MATT-POCOCK",
   "LICENSE-cursor-team-kit",
   "LICENSE-thermos",
   "NOTICE.md",

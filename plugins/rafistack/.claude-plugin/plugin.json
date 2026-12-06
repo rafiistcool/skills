@@ -1,32 +1,26 @@
 {
-  "name": "pstack",
-  "displayName": "pstack (Claude Code port)",
-  "version": "0.9.174",
-  "description": "If you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence. Ported from cursor/plugins/pstack to Claude Code. Original pstack by Lauren Tan (poteto).",
+  "name": "rafistack",
+  "displayName": "Rafi Stack",
+  "version": "0.1.0",
+  "description": "Rafi Stack bundles the pstack execution stack, selected Matt Pocock planning skills, and autonomous orchestration for Antigravity, Claude Code, and Codex.",
   "author": {
-    "name": "Michael Denyer",
-    "url": "https://github.com/michael-denyer"
+    "name": "Rafael Till"
   },
-  "homepage": "https://github.com/michael-denyer/pstack-claude",
-  "repository": "https://github.com/michael-denyer/pstack-claude",
+  "homepage": "https://github.com/rafiistcool/skills",
+  "repository": "https://github.com/rafiistcool/skills",
   "license": "MIT",
   "keywords": [
+    "rafistack",
     "pstack",
     "poteto-mode",
     "workflow",
     "principles",
-    "agent-style",
     "subagents",
-    "unslop",
     "claude-code",
+    "antigravity",
+    "codex",
     "skills",
     "tdd",
-    "code-review",
-    "parallel-agents",
-    "codex",
-    "opencode",
-    "vibe",
-    "gemini-cli",
-    "prime-agent"
+    "code-review"
   ]
 }

@@ -1,40 +1,34 @@
 {
-  "name": "pstack",
-  "version": "0.9.174",
-  "description": "If you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence. Codex port of the Claude Code plugin; skills are shared, tool names resolve via skills/poteto-mode/references/codex-tools.md. Original pstack by Lauren Tan (poteto).",
+  "name": "rafistack",
+  "version": "0.1.0",
+  "description": "Rafi Stack bundles the pstack execution stack, selected Matt Pocock planning skills, and autonomous orchestration for Antigravity, Claude Code, and Codex. On Codex, tool names resolve via skills/poteto-mode/references/codex-tools.md.",
   "author": {
-    "name": "Michael Denyer",
-    "url": "https://github.com/michael-denyer"
+    "name": "Rafael Till"
   },
-  "homepage": "https://github.com/michael-denyer/pstack-claude",
-  "repository": "https://github.com/michael-denyer/pstack-claude",
+  "homepage": "https://github.com/rafiistcool/skills",
+  "repository": "https://github.com/rafiistcool/skills",
   "license": "MIT",
   "keywords": [
+    "rafistack",
     "pstack",
     "poteto-mode",
     "workflow",
     "principles",
-    "agent-style",
     "subagents",
-    "unslop",
     "claude-code",
+    "antigravity",
+    "codex",
     "skills",
     "tdd",
-    "code-review",
-    "parallel-agents",
-    "codex",
-    "opencode",
-    "vibe",
-    "gemini-cli",
-    "prime-agent"
+    "code-review"
   ],
   "skills": "./skills/",
   "hooks": "./hooks/codex-hooks.json",
   "interface": {
-    "displayName": "pstack",
-    "shortDescription": "Rigorous, parallelizable agent workflows: go deep first, write less, verify everything",
-    "longDescription": "pstack guides agent work through poteto-mode's principles, parallel design exploration (architect/arena), adversarial multi-model review (interrogate), root-cause debugging, prose deslopping, and verified delivery. Skills are shared with the Claude Code build; on Codex, tool names resolve via the codex-tools mapping.",
-    "developerName": "Michael Denyer (port of Lauren Tan's pstack)",
+    "displayName": "Rafi Stack",
+    "shortDescription": "Rigorous, parallelizable agent workflows: grill, spec, ticket, execute, verify",
+    "longDescription": "Rafi Stack bundles the pstack execution workflows (poteto-mode, architect/arena, interrogate, TDD, root-cause debugging, verified delivery) with selected Matt Pocock planning skills (grill-me, to-spec, to-tickets, improve-codebase-architecture, retro, handoff) for Antigravity, Claude Code, and Codex.",
+    "developerName": "Rafael Till (bundling pstack-claude & Matt Pocock skills)",
     "category": "Developer Tools",
     "capabilities": [
       "Interactive",
@@ -43,9 +37,9 @@
     ],
     "defaultPrompt": [
       "Work on this in poteto-mode.",
-      "Interrogate this diff with multiple models."
+      "Grill me on this design."
     ],
-    "websiteURL": "https://github.com/michael-denyer/pstack-claude",
+    "websiteURL": "https://github.com/rafiistcool/skills",
     "brandColor": "#7C3AED",
     "composerIcon": "./assets/pstack-icon.png",
     "logo": "./assets/pstack-icon.png"

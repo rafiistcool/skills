@@ -72,7 +72,7 @@ const EXECUTORS = {
     if (exists(step.to)) return present;
     const parent = dirname(step.to);
     mkdirSync(parent, { recursive: true });
-    const temp = mkdtempSync(join(parent, ".pstack-copy-"));
+    const temp = mkdtempSync(join(parent, ".rafistack-copy-"));
     try {
       const plugin = join(temp, "plugin");
       cpSync(step.from, plugin, { recursive: true, filter: withoutNodeModules(step.from) });
