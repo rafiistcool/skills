@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+import { main } from "../plugins/rafistack/skills/queue/scripts/cli.mjs";
+
+main(process.argv.slice(2))
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });

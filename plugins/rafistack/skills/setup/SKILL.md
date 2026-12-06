@@ -33,7 +33,10 @@ If `existingToolkitError` or `localOverridesError` is non-null, report the JSON 
 Present a short summary of what `detect` found (detected commands, existing config, existing hooks). Ask the user only for values that are missing or that they want to change:
 
 1. **Issue tracker:** provider (`linear` default, `github`, or `local`), team key (required for `linear`, e.g. `ENG`), and triage labels (defaults: `ready-for-agent`, `needs-human`).
-2. **Queue defaults:** merge level (`B` default, `A` merge-ready only, or `C` minimal gate), primary runtime (`antigravity`, `claude`, or `codex`, defaulting to `globalConfig.defaultHarness` when set), and concurrency limits (defaults: 1 spec, 5 tickets).
+2. **Queue defaults:**
+   - Concurrent specs (`queue.maxConcurrentSpecs`, default `1`) and concurrent tickets (`queue.maxConcurrentTickets`, default `5`). Always show these defaults and let the user keep `1 / 5` or set custom limits.
+   - Merge level (`B` default, `A` merge-ready only, or `C` minimal gate).
+   - Primary runtime (`antigravity`, `claude`, or `codex`, defaulting to `globalConfig.defaultHarness` when set).
 3. **Verification commands:** confirm or override detected `test`, `testFast`, `lint`, `typecheck`, and `build` commands, plus `checks.languageChecks`.
 
 Keep existing non-empty fields from `existingToolkit` unless the user explicitly asks to change them.

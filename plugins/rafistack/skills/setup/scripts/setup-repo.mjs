@@ -510,6 +510,9 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
+  if (!command || command === "--help" || command === "-h" || command === "help") {
+    return { command: "help", opts: {} };
+  }
   const opts = {
     repo: process.cwd(),
     configJson: null,

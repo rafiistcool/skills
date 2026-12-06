@@ -1,0 +1,276 @@
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+
+export const TICKET_STATUSES = new Set([
+  "queued",
+  "running",
+  "retrying",
+  "pr_open",
+  "ready_for_human",
+  "merging",
+  "merged",
+  "needs_human",
+]);
+
+export const IN_FLIGHT_STATUSES = new Set(["running", "retrying", "pr_open", "merging"]);
+
+const ALLOWED_TRANSITIONS = Object.freeze({
+  queued: new Set(["running", "needs_human"]),
+  running: new Set(["pr_open", "retrying", "needs_human"]),
+  retrying: new Set(["running", "needs_human"]),
+  pr_open: new Set(["ready_for_human", "merging", "retrying", "needs_human"]),
+  ready_for_human: new Set(["merging", "merged", "needs_human"]),
+  merging: new Set(["merged", "pr_open", "retrying", "needs_human"]),
+  merged: new Set([]),
+  needs_human: new Set(["queued", "retrying"]),
+});
+
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+export function sanitizeId(raw) {
+  return String(raw)
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+}
+
+export function resolveQueueStateDir(repoRoot, { home = homedir(), env = process.env, stateDir = null } = {}) {
+  if (stateDir) return resolve(stateDir);
+  const absRepo = resolve(repoRoot);
+  const slug = sanitizeId(basename(absRepo)) || "repo";
+  const hash = createHash("sha256").update(absRepo).digest("hex").slice(0, 12);
+  const stateBase = env.XDG_STATE_HOME || join(home, ".local", "state");
+  return join(stateBase, "rafistack", "queues", `${slug}-${hash}`);
+}
+
+export function writeFileAtomic(filePath, content) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tempDir = mkdtempSync(join(dir, ".rafistack-q-"));
+  const tempFile = join(tempDir, "tmp");
+  try {
+    writeFileSync(tempFile, content, "utf8");
+    renameSync(tempFile, filePath);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+export function writeJsonAtomic(filePath, value) {
+  writeFileAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readJsonOrNull(filePath) {
+  if (!existsSync(filePath)) return null;
+  return JSON.parse(readFileSync(filePath, "utf8"));
+}
+
+export class QueueStore {
+  constructor(stateDir, repoRoot) {
+    this.stateDir = resolve(stateDir);
+    this.repoRoot = resolve(repoRoot);
+    this.ticketsDir = join(this.stateDir, "tickets");
+    this.logsDir = join(this.stateDir, "logs");
+    this.worktreesDir = join(this.stateDir, "worktrees");
+    this.metaPath = join(this.stateDir, "queue.json");
+    this.mergeLockPath = join(this.stateDir, "merge.lock");
+  }
+
+  ensureDirs() {
+    mkdirSync(this.ticketsDir, { recursive: true });
+    mkdirSync(this.logsDir, { recursive: true });
+    mkdirSync(this.worktreesDir, { recursive: true });
+  }
+
+  readMeta() {
+    const existing = readJsonOrNull(this.metaPath);
+    if (existing) return existing;
+    return {
+      schemaVersion: 1,
+      repoRoot: this.repoRoot,
+      paused: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  writeMeta(patch) {
+    this.ensureDirs();
+    const next = {
+      ...this.readMeta(),
+      ...patch,
+      repoRoot: this.repoRoot,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(this.metaPath, next);
+    return next;
+  }
+
+  ticketPath(ticketId) {
+    return join(this.ticketsDir, `${sanitizeId(ticketId)}.json`);
+  }
+
+  logPath(ticketId, attempt) {
+    return join(this.logsDir, `${sanitizeId(ticketId)}-attempt-${attempt}.log`);
+  }
+
+  worktreePath(ticketId) {
+    return join(this.worktreesDir, sanitizeId(ticketId));
+  }
+
+  readTicket(ticketId) {
+    return readJsonOrNull(this.ticketPath(ticketId));
+  }
+
+  listTickets() {
+    if (!existsSync(this.ticketsDir)) return [];
+    const records = [];
+    for (const entry of readdirSync(this.ticketsDir).sort()) {
+      if (!entry.endsWith(".json")) continue;
+      const data = readJsonOrNull(join(this.ticketsDir, entry));
+      if (data) records.push(data);
+    }
+    return records;
+  }
+
+  writeTicket(record) {
+    this.ensureDirs();
+    if (!TICKET_STATUSES.has(record.status)) {
+      throw new Error(`Invalid ticket status: ${record.status}`);
+    }
+    const next = {
+      ...record,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(this.ticketPath(record.id), next);
+    return next;
+  }
+
+  createTicket({ id, specId, title, url = null, maxRetries = 2 }) {
+    const now = new Date().toISOString();
+    return this.writeTicket({
+      id,
+      specId: specId || null,
+      title,
+      url,
+      status: "queued",
+      attempt: 0,
+      maxRetries,
+      branch: `rafistack/${sanitizeId(id)}`,
+      worktreePath: this.worktreePath(id),
+      pid: null,
+      prUrl: null,
+      prNumber: null,
+      headSha: null,
+      logPath: null,
+      lastError: null,
+      lastFailedCheck: null,
+      createdAt: now,
+      startedAt: null,
+      mergedAt: null,
+    });
+  }
+
+  transitionTicket(ticketId, toStatus, patch = {}) {
+    const current = this.readTicket(ticketId);
+    if (!current) {
+      throw new Error(`Unknown ticket in queue store: ${ticketId}`);
+    }
+    if (!TICKET_STATUSES.has(toStatus)) {
+      throw new Error(`Invalid target ticket status: ${toStatus}`);
+    }
+    if (current.status !== toStatus && !ALLOWED_TRANSITIONS[current.status]?.has(toStatus)) {
+      throw new Error(`Illegal ticket transition for ${ticketId}: ${current.status} -> ${toStatus}`);
+    }
+    return this.writeTicket({
+      ...current,
+      ...patch,
+      status: toStatus,
+    });
+  }
+
+  reconcileStaleRuns() {
+    const recovered = [];
+    for (const ticket of this.listTickets()) {
+      if (ticket.status === "running" && ticket.pid && !isProcessAlive(ticket.pid)) {
+        const nextStatus = ticket.attempt < ticket.maxRetries ? "retrying" : "needs_human";
+        const updated = this.transitionTicket(ticket.id, nextStatus, {
+          pid: null,
+          lastError: `Worker process ${ticket.pid} exited unexpectedly before recording status`,
+          lastFailedCheck: "worker-process",
+        });
+        recovered.push(updated);
+      }
+    }
+    return recovered;
+  }
+
+  acquireMergeLock() {
+    this.ensureDirs();
+    const tryCreate = () => {
+      const fd = openSync(this.mergeLockPath, "wx");
+      try {
+        writeFileSync(
+          fd,
+          `${JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() })}\n`,
+          "utf8",
+        );
+      } finally {
+        closeSync(fd);
+      }
+    };
+
+    try {
+      tryCreate();
+      return () => {
+        try {
+          unlinkSync(this.mergeLockPath);
+        } catch {
+          // Lock already released.
+        }
+      };
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      const existing = readJsonOrNull(this.mergeLockPath);
+      if (existing?.pid && !isProcessAlive(existing.pid)) {
+        try {
+          unlinkSync(this.mergeLockPath);
+        } catch {
+          // Another process cleared it first.
+        }
+        tryCreate();
+        return () => {
+          try {
+            unlinkSync(this.mergeLockPath);
+          } catch {
+            // Lock already released.
+          }
+        };
+      }
+      return null;
+    }
+  }
+}

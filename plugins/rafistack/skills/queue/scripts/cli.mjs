@@ -1,0 +1,249 @@
+#!/usr/bin/env node
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  resolveEffectiveConfig,
+  VALID_HARNESSES,
+  VALID_MERGE_LEVELS,
+} from "../../setup/scripts/setup-repo.mjs";
+import { buildStatusReport, formatMorningBrief, tickOnce } from "./runner.mjs";
+import { QueueStore, resolveQueueStateDir } from "./state.mjs";
+import { createTracker } from "./tracker.mjs";
+
+const USAGE = `Usage: rafistack-queue <command> [options]
+
+Commands:
+  plan       Dry-run: show which specs and tickets would be scheduled next
+  start      Run the autonomous queue loop (pass --once for a single cycle)
+  status     Show current queue state, active specs, limits, and ticket counts
+  brief      Print a compact morning summary (merged PRs, active, needs-human)
+  pause      Pause new ticket dispatches while allowing running work to finish
+  resume     Resume ticket dispatches (pass --retry <id> to requeue a needs-human ticket)
+
+Options:
+  --repo <path>          Target repository path (defaults to current directory)
+  --state-dir <path>     Override queue state directory
+  --once                 Run one scheduling + merge cycle and exit (start only)
+  --poll-seconds <n>     Seconds between polling cycles (default: 30, start only)
+  --max-retries <n>      Max attempts per ticket before needs-human (default: 2)
+  --merge-level <A|B|C>  Override configured defaultMergeLevel for this run
+  --max-specs <n>        Override configured maxConcurrentSpecs for this run
+  --max-tickets <n>      Override configured maxConcurrentTickets for this run
+  --harness <name>       Override configured harness (antigravity|claude|codex)
+  --retry <id>           Requeue a needs_human ticket when resuming
+  --dry-run              Show planned actions without launching workers or merging
+  --json                 Emit machine-readable JSON output
+  --help                 Show this help
+`;
+
+function parseArgs(argv) {
+  const [command, ...rest] = argv;
+  if (!command || command === "--help" || command === "-h" || command === "help") {
+    return { command: "help", opts: {} };
+  }
+  const opts = {
+    repo: process.cwd(),
+    stateDir: null,
+    once: false,
+    pollSeconds: 30,
+    maxRetries: 2,
+    mergeLevel: null,
+    maxSpecs: null,
+    maxTickets: null,
+    harness: null,
+    retryId: null,
+    dryRun: false,
+    json: false,
+  };
+
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === "--repo") opts.repo = rest[++i];
+    else if (arg === "--state-dir") opts.stateDir = rest[++i];
+    else if (arg === "--once") opts.once = true;
+    else if (arg === "--poll-seconds") opts.pollSeconds = Number(rest[++i]);
+    else if (arg === "--max-retries") opts.maxRetries = Number(rest[++i]);
+    else if (arg === "--merge-level") opts.mergeLevel = rest[++i];
+    else if (arg === "--max-specs") opts.maxSpecs = Number(rest[++i]);
+    else if (arg === "--max-tickets") opts.maxTickets = Number(rest[++i]);
+    else if (arg === "--harness") opts.harness = rest[++i];
+    else if (arg === "--retry") opts.retryId = rest[++i];
+    else if (arg === "--dry-run") opts.dryRun = true;
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "--help" || arg === "-h") return { command: "help", opts };
+    else throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  return { command: command || "help", opts };
+}
+
+function applyCliOverrides(config, opts) {
+  const next = JSON.parse(JSON.stringify(config));
+  if (opts.mergeLevel) {
+    if (!VALID_MERGE_LEVELS.has(opts.mergeLevel)) {
+      throw new Error(`Invalid --merge-level "${opts.mergeLevel}" (expected A, B, or C)`);
+    }
+    next.queue.defaultMergeLevel = opts.mergeLevel;
+  }
+  if (opts.maxSpecs !== null) {
+    if (!Number.isInteger(opts.maxSpecs) || opts.maxSpecs < 1) {
+      throw new Error("--max-specs must be an integer >= 1");
+    }
+    next.queue.maxConcurrentSpecs = opts.maxSpecs;
+  }
+  if (opts.maxTickets !== null) {
+    if (!Number.isInteger(opts.maxTickets) || opts.maxTickets < 1) {
+      throw new Error("--max-tickets must be an integer >= 1");
+    }
+    next.queue.maxConcurrentTickets = opts.maxTickets;
+  }
+  if (opts.harness) {
+    if (!VALID_HARNESSES.has(opts.harness)) {
+      throw new Error(`Invalid --harness "${opts.harness}" (expected antigravity, claude, or codex)`);
+    }
+    next.queue.harness = opts.harness;
+  }
+  return next;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function main(argv) {
+  const { command, opts } = parseArgs(argv);
+  if (command === "help") {
+    console.log(USAGE);
+    return 0;
+  }
+
+  const effective = resolveEffectiveConfig(opts.repo);
+  const config = applyCliOverrides(effective.config, opts);
+  const stateDir = resolveQueueStateDir(effective.repoRoot, { stateDir: opts.stateDir });
+  const store = new QueueStore(stateDir, effective.repoRoot);
+
+  if (command === "status" || command === "brief") {
+    store.reconcileStaleRuns();
+    const report = buildStatusReport({ store, config });
+    if (opts.json) console.log(JSON.stringify(report, null, 2));
+    else console.log(formatMorningBrief(report));
+    return 0;
+  }
+
+  if (command === "pause") {
+    const meta = store.writeMeta({ paused: true });
+    if (opts.json) console.log(JSON.stringify(meta, null, 2));
+    else console.log(`Queue paused for ${effective.repoRoot} (${stateDir}).`);
+    return 0;
+  }
+
+  if (command === "resume") {
+    const meta = store.writeMeta({ paused: false });
+    let retried = null;
+    if (opts.retryId) {
+      const existing = store.readTicket(opts.retryId);
+      if (!existing) throw new Error(`Ticket "${opts.retryId}" not found in queue state`);
+      retried = store.transitionTicket(opts.retryId, "retrying", {
+        attempt: 0,
+        lastError: null,
+        lastFailedCheck: null,
+      });
+    }
+    if (opts.json) console.log(JSON.stringify({ meta, retried }, null, 2));
+    else {
+      console.log(`Queue resumed for ${effective.repoRoot}.`);
+      if (retried) console.log(`Requeued ${retried.id} for retry.`);
+    }
+    return 0;
+  }
+
+  if (command === "plan") {
+    const tracker = createTracker(config, { repoRoot: effective.repoRoot });
+    const result = await tickOnce({ store, tracker, config, dryRun: true, maxRetries: opts.maxRetries });
+    if (opts.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      const { frontier } = result;
+      console.log(
+        `Plan for ${effective.repoRoot} (limits: ${frontier.limits.maxConcurrentSpecs} spec(s), ${frontier.limits.maxConcurrentTickets} ticket(s), merge level ${config.queue.defaultMergeLevel}):`,
+      );
+      if (!frontier.selected.length) {
+        console.log("  No runnable tickets in the frontier.");
+      } else {
+        for (const item of frontier.selected) {
+          console.log(`  + ${item.id} [spec: ${item.specKey}] ${item.title}`);
+        }
+      }
+      if (frontier.skipped.length) {
+        console.log(`  Skipped: ${frontier.skipped.length} issue(s)`);
+      }
+    }
+    return 0;
+  }
+
+  if (command === "start") {
+    const tracker = createTracker(config, { repoRoot: effective.repoRoot });
+    if (opts.once || opts.dryRun) {
+      const result = await tickOnce({
+        store,
+        tracker,
+        config,
+        dryRun: opts.dryRun,
+        maxRetries: opts.maxRetries,
+      });
+      if (opts.json) console.log(JSON.stringify(result, null, 2));
+      else console.log(formatMorningBrief(buildStatusReport({ store, config })));
+      return 0;
+    }
+
+    let stopping = false;
+    const onStop = () => {
+      stopping = true;
+    };
+    process.on("SIGINT", onStop);
+    process.on("SIGTERM", onStop);
+
+    const pollMs = Math.max(5, Number(opts.pollSeconds) || 30) * 1000;
+    while (!stopping) {
+      const result = await tickOnce({
+        store,
+        tracker,
+        config,
+        dryRun: false,
+        maxRetries: opts.maxRetries,
+      });
+      const report = buildStatusReport({ store, config });
+      if (opts.json) {
+        console.log(JSON.stringify({ timestamp: new Date().toISOString(), result, report }));
+      } else {
+        console.log(`\n[${new Date().toISOString()}]\n${formatMorningBrief(report)}`);
+      }
+      const hasWork =
+        result.frontier.selected.length > 0 ||
+        report.counts.running > 0 ||
+        report.counts.prOpen > 0 ||
+        report.counts.retrying > 0 ||
+        report.counts.merging > 0;
+      if (!hasWork && !report.paused) {
+        console.log("Queue drained: no runnable or in-flight tickets remain.");
+        break;
+      }
+      if (stopping) break;
+      await sleep(pollMs);
+    }
+    return 0;
+  }
+
+  throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
+}
+
+const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isEntrypoint) {
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error) => {
+      console.error(error.message);
+      process.exitCode = 1;
+    });
+}
