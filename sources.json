@@ -448,13 +448,13 @@
       "source": "mattpocock/skills",
       "upstreamPath": "skills/engineering/to-spec",
       "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
-      "modified": false
+      "modified": true
     },
     "to-tickets": {
       "source": "mattpocock/skills",
       "upstreamPath": "skills/engineering/to-tickets",
       "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
-      "modified": false
+      "modified": true
     },
     "typescript-best-practices": {
       "source": "pstack-claude",
