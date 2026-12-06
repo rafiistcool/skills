@@ -2,7 +2,7 @@
 
 Multi-harness agent plugin bundling the vendored [`pstack-claude`](https://github.com/michael-denyer/pstack-claude) execution stack, selected planning skills from [`mattpocock/skills`](https://github.com/mattpocock/skills), and autonomous orchestration tooling for **Antigravity**, **Claude Code**, and **Codex**.
 
-See [SPEC.md](SPEC.md) for the full architecture and roadmap, and [sources.json](sources.json) for per-skill upstream provenance and modification status.
+See [docs/workflows.md](docs/workflows.md) for a guide on when to use each skill and end-to-end example workflows, [docs/runtime-notes.md](docs/runtime-notes.md) for verified Antigravity/Claude/Codex behavior, [SPEC.md](SPEC.md) for the full architecture and roadmap, and [sources.json](sources.json) for per-skill upstream provenance and modification status.
 
 ## Repository Layout
 
