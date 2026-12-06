@@ -1,5 +1,5 @@
 <EXTREMELY_IMPORTANT>
-You have pstack.
+You have rafistack (bundling pstack).
 
 Read the `poteto-mode` skill's `SKILL.md` in full with `read_file` and follow its instructions when a task meets any of these:
 
