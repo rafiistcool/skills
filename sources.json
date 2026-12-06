@@ -393,6 +393,10 @@
       "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
       "modified": false
     },
+    "setup": {
+      "source": "rafistack",
+      "modified": false
+    },
     "setup-pstack": {
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/setup-pstack",
