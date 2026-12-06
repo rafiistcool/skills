@@ -102,8 +102,8 @@ function installHarness(harness, ctx, detected) {
 }
 
 function readEnv() {
-  const { PATH, Path, PATHEXT, XDG_DATA_HOME, RAFISTACK_REPO } = process.env;
-  const env = { PATH, Path, PATHEXT, XDG_DATA_HOME, RAFISTACK_REPO };
+  const { PATH, Path, PATHEXT, XDG_DATA_HOME, RAFISTACK_REPO, GEMINI_HOME } = process.env;
+  const env = { PATH, Path, PATHEXT, XDG_DATA_HOME, RAFISTACK_REPO, GEMINI_HOME };
   return Object.fromEntries(Object.entries(env).filter(([, value]) => value !== undefined));
 }
 

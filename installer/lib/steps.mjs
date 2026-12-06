@@ -5,11 +5,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   symlinkSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { which } from "./detect.mjs";
 import { stagePlugin, withoutNodeModules } from "./bundle.mjs";
@@ -24,6 +25,8 @@ export function describeStep(step) {
       return `stage: ${step.from} -> ${step.to}${step.exclude?.length ? ` (without ${step.exclude.join(", ")})` : ""}${step.warning ? `\n    warning: ${step.warning}` : ""}`;
     case "link-skills":
       return `link each skill under ${step.from} into ${step.to}`;
+    case "link-agy-plugins":
+      return `link plugins: ${join(step.targetDir, "plugins")} -> ${step.source}`;
     case "manual":
       return ["in your agent session:", ...step.lines.map((l) => `    ${l}`)].join("\n");
   }
@@ -113,6 +116,55 @@ const EXECUTORS = {
       skipped: linked === 0,
       detail: `${linked} linked, ${kept.length} already present`,
     };
+  },
+  "link-agy-plugins": (step, ctx) => {
+    const linkType = ctx.platform === "win32" ? "junction" : "dir";
+    const pluginsPath = join(step.targetDir, "plugins");
+    const desiredSource = resolve(step.source);
+
+    if (!exists(pluginsPath)) {
+      symlinkSync(step.source, pluginsPath, linkType);
+      return { ok: true, detail: `linked ${pluginsPath} -> ${step.source}` };
+    }
+
+    const stat = lstatSync(pluginsPath);
+    if (stat.isSymbolicLink()) {
+      const currentTarget = resolve(dirname(pluginsPath), readlinkSync(pluginsPath));
+      if (currentTarget === desiredSource) {
+        return { ok: true, skipped: true, detail: `already linked: ${pluginsPath} -> ${step.source}` };
+      }
+      return {
+        ok: false,
+        detail: `${pluginsPath} is a symlink to ${currentTarget} (expected ${desiredSource})`,
+      };
+    }
+
+    if (stat.isDirectory()) {
+      const pluginPath = join(pluginsPath, step.pluginName);
+      const sourcePlugin = join(step.source, step.pluginName);
+      const desiredPlugin = resolve(sourcePlugin);
+      if (!exists(pluginPath)) {
+        symlinkSync(sourcePlugin, pluginPath, linkType);
+        return { ok: true, detail: `linked ${pluginPath} -> ${sourcePlugin}` };
+      }
+      const pluginStat = lstatSync(pluginPath);
+      if (pluginStat.isSymbolicLink()) {
+        const currentTarget = resolve(dirname(pluginPath), readlinkSync(pluginPath));
+        if (currentTarget === desiredPlugin) {
+          return { ok: true, skipped: true, detail: `already linked: ${pluginPath} -> ${sourcePlugin}` };
+        }
+        return {
+          ok: false,
+          detail: `${pluginPath} is a symlink to ${currentTarget} (expected ${desiredPlugin})`,
+        };
+      }
+      return {
+        ok: false,
+        detail: `${pluginPath} already exists and is not a symlink to ${desiredPlugin}`,
+      };
+    }
+
+    return { ok: false, detail: `${pluginsPath} exists and is not a directory or symlink` };
   },
 };
 

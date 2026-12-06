@@ -49,7 +49,7 @@ Install individually per harness using the repository installer (dry-run support
 # Inspect detected harnesses
 node installer/bin/rafistack-install.mjs --list
 
-# Antigravity (stages plugin excluding agents/ and non-agy hook files, then runs agy plugin install)
+# Antigravity (stages plugin excluding agents/ and non-agy hook files, runs agy plugin install, and links plugins into T3 Code isolated Antigravity profiles if present)
 node installer/bin/rafistack-install.mjs --only agy
 
 # Claude Code
