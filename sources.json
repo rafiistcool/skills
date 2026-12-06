@@ -1,0 +1,490 @@
+{
+  "schemaVersion": 1,
+  "upstreams": {
+    "pstack-claude": {
+      "repo": "https://github.com/michael-denyer/pstack-claude",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "shortCommit": "0f3d74b",
+      "license": "MIT",
+      "licenseFiles": [
+        "LICENSE-PSTACK",
+        "LICENSE-PSTACK-CLAUDE",
+        "LICENSE-cursor-team-kit",
+        "LICENSE-thermos"
+      ]
+    },
+    "mattpocock/skills": {
+      "repo": "https://github.com/mattpocock/skills",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "shortCommit": "1f8d61c",
+      "license": "MIT",
+      "licenseFiles": [
+        "LICENSE-MATT-POCOCK"
+      ]
+    }
+  },
+  "skills": {
+    "architect": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/architect",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "arena": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/arena",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "automate-me": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/automate-me",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "babysit": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/babysit",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "benchmark-checklist": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/benchmark-checklist",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "blast-radius": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/blast-radius",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "bro": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/bro",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "codebase-design": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/engineering/codebase-design",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "correct": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/correct",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "create-formal-verification-skill": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/create-formal-verification-skill",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "create-verification-skill": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/create-verification-skill",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "deslop": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/deslop",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "figure-it-out": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/figure-it-out",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "fix-ci": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/fix-ci",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "fix-merge-conflicts": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/fix-merge-conflicts",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "get-pr-comments": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/get-pr-comments",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "grill-me": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/productivity/grill-me",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "grilling": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/productivity/grilling",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "handoff": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/productivity/handoff",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "how": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/how",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "improve-codebase-architecture": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/engineering/improve-codebase-architecture",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "in-your-own-words": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/in-your-own-words",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "interrogate": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/interrogate",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "ketchup": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/ketchup",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "ketchup-video": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/ketchup-video",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "maintain-formal-verification-skill": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/maintain-formal-verification-skill",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "maintain-verification-skill": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/maintain-verification-skill",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "make-pr-easy-to-review": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/make-pr-easy-to-review",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "no-comments": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/no-comments",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "poteto-help": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/poteto-help",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "poteto-mode": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/poteto-mode",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-attack-the-premise": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-attack-the-premise",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-boundary-discipline": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-boundary-discipline",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-build-the-lever": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-build-the-lever",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-encode-lessons-in-structure": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-encode-lessons-in-structure",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-exhaust-the-design-space": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-exhaust-the-design-space",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-experience-first": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-experience-first",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-explain-the-number": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-explain-the-number",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-fix-root-causes": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-fix-root-causes",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-foundational-thinking": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-foundational-thinking",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-guard-the-context-window": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-guard-the-context-window",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-laziness-protocol": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-laziness-protocol",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-make-operations-idempotent": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-make-operations-idempotent",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-migrate-callers-then-delete-legacy-apis": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-migrate-callers-then-delete-legacy-apis",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-minimize-reader-load": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-minimize-reader-load",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-model-the-domain": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-model-the-domain",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-never-block-on-the-human": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-never-block-on-the-human",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-outcome-oriented-execution": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-outcome-oriented-execution",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-prove-it-works": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-prove-it-works",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-redesign-from-first-principles": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-redesign-from-first-principles",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-separate-before-serializing-shared-state": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-separate-before-serializing-shared-state",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-sequence-verifiable-units": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-sequence-verifiable-units",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-subtract-before-you-add": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-subtract-before-you-add",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-test-behavior-not-implementation": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-test-behavior-not-implementation",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "principle-type-system-discipline": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/principle-type-system-discipline",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "recall": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/recall",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "reflect": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/reflect",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "reframe": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/reframe",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "retro": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/engineering/retro",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "setup-pstack": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/setup-pstack",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "sharpen": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/sharpen",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "show-me-your-work": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/show-me-your-work",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "statechart": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/statechart",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "swarm": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/swarm",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "tdd": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/tdd",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "teach": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/teach",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "technical-writing": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/technical-writing",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "thermo-nuclear-code-quality-review": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/thermo-nuclear-code-quality-review",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "thermo-nuclear-review": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/thermo-nuclear-review",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "thermos": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/thermos",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "to-spec": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/engineering/to-spec",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "to-tickets": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/engineering/to-tickets",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    },
+    "typescript-best-practices": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/typescript-best-practices",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "unslop": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/unslop",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "what-did-i-get-done": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/what-did-i-get-done",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "why": {
+      "source": "pstack-claude",
+      "upstreamPath": "plugins/pstack/skills/why",
+      "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
+      "modified": false
+    },
+    "writing-for-agents": {
+      "source": "mattpocock/skills",
+      "upstreamPath": "skills/productivity/writing-for-agents",
+      "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
+      "modified": false
+    }
+  }
+}
