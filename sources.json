@@ -21,6 +21,15 @@
       "licenseFiles": [
         "LICENSE-MATT-POCOCK"
       ]
+    },
+    "cursor/plugins": {
+      "repo": "https://github.com/cursor/plugins",
+      "commit": "aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb",
+      "shortCommit": "aa9d1df",
+      "license": "MIT",
+      "licenseFiles": [
+        "LICENSE-PSTACK"
+      ]
     }
   },
   "skills": {
@@ -198,6 +207,12 @@
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
       "modified": false
     },
+    "no-prose": {
+      "source": "cursor/plugins",
+      "upstreamPath": "pstack/skills/no-prose",
+      "commit": "aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb",
+      "modified": true
+    },
     "poteto-help": {
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/poteto-help",
@@ -208,7 +223,7 @@
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/poteto-mode",
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
-      "modified": false
+      "modified": true
     },
     "principle-attack-the-premise": {
       "source": "pstack-claude",
