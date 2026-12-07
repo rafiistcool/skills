@@ -137,6 +137,11 @@ export class QueueStore {
     return join(this.logsDir, `${sanitizeId(ticketId)}-attempt-${attempt}.log`);
   }
 
+  reviewLogPath(ticketId, headSha, index = 0) {
+    const shortSha = sanitizeId(String(headSha || "head")).slice(0, 12) || "head";
+    return join(this.logsDir, `${sanitizeId(ticketId)}-review-${shortSha}-${index}.log`);
+  }
+
   worktreePath(ticketId) {
     return join(this.worktreesDir, sanitizeId(ticketId));
   }
@@ -185,6 +190,7 @@ export class QueueStore {
       prUrl: null,
       prNumber: null,
       headSha: null,
+      reviewedHeadSha: null,
       logPath: null,
       lastError: null,
       lastFailedCheck: null,

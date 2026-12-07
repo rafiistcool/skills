@@ -29,6 +29,10 @@ Run the two thermo review passes as async background subagents in parallel, then
 
 If individual background summaries are already visible to the user, do not restate them wholesale. Surface the unified verdict, the highest-signal findings, and any remaining uncertainty.
 
+## Cross-provider reviewers (T3 Code & `~/.config/rafistack/config.json`)
+
+Check `~/.config/rafistack/config.json` (`reviews.thermos`, falling back to `reviews.default`) before launching the two review passes. When configured entries target another provider and the host exposes `delegate_task`, call `orchestrator_capabilities` once and run each cross-provider pass via `delegate_task` (`role: "review"`, configured provider/model/effort, passing the full `thermo-nuclear-review/SKILL.md` or `thermo-nuclear-code-quality-review/SKILL.md` path plus scoped diff context). Keep same-provider passes on the native subagent tool. When no cross-provider review entry is configured, follow step 3 verbatim.
+
 ## Models
 
 Role defaults, stamped from `plugins/pstack/models.json` (edit there, rerun `tools/generate.mjs`). A matching role line in the `pstack-models.md` override sheet overrides each at runtime; `/setup-pstack` writes it and lists its path per runtime.

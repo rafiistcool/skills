@@ -54,6 +54,10 @@ Verify the synthesized artifact like any other output, per the **prove-it-works*
 
 One synthesized artifact, with a short synthesis note alongside naming the base and why, the cross-judge's verdict or that Phase C skipped the judge, each graft with its source candidate, what was rejected and why, any convergence or dropouts, and the verification result.
 
+## Cross-provider candidates and judge (T3 Code & `~/.config/rafistack/config.json`)
+
+Check `~/.config/rafistack/config.json` (`reviews.arena`, falling back to `reviews.default`) before choosing Phase A runners and the Phase C cross-judge. When configured entries target another provider and the host exposes `delegate_task`, call `orchestrator_capabilities` once and dispatch cross-provider candidates via `delegate_task` with `isolation: "worktree"` and the configured provider/model/effort (and dispatch the Phase C cross-family judge via `delegate_task` with `role: "review"` when a cross-provider model is available). Keep same-provider seats on the native subagent tool.
+
 ## Models
 
 Role defaults, stamped from `plugins/pstack/models.json` (edit there, rerun `tools/generate.mjs`). A matching role line in the `pstack-models.md` override sheet overrides each at runtime; `/setup-pstack` writes it and lists its path per runtime.

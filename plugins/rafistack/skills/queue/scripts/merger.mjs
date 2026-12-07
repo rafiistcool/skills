@@ -1,6 +1,11 @@
 import { execFileSync } from "node:child_process";
 
-import { cleanupWorktree } from "./worker.mjs";
+import {
+  buildReviewPrompt,
+  cleanupWorktree,
+  parseReviewVerdict,
+  spawnWorkerProcess,
+} from "./worker.mjs";
 
 const FAILING_CONCLUSIONS = new Set([
   "FAILURE",
@@ -120,24 +125,115 @@ export function fetchPrStatus({ repoRoot, prRef }) {
   return JSON.parse(out);
 }
 
-export function runRepoVerificationCommands({ worktreePath, commands = {} }) {
-  const ordered = ["lint", "typecheck", "testFast", "test", "build"];
+function normalizePathPrefix(rawPath) {
+  return String(rawPath || "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+}
+
+function fileMatchesPackage(filePath, pkgPath) {
+  const file = normalizePathPrefix(filePath);
+  const prefix = normalizePathPrefix(pkgPath);
+  if (!prefix) return true;
+  return file === prefix || file.startsWith(`${prefix}/`);
+}
+
+function pickLocalCommandsFromBlock(block, scopeLabel, ciOnlyList = []) {
+  if (!block || typeof block !== "object") return [];
+  const ciOnly = new Set(Array.isArray(ciOnlyList) ? ciOnlyList : []);
+  const get = (key) => {
+    if (ciOnly.has(key)) return "";
+    const val = block[key];
+    return typeof val === "string" ? val.trim() : "";
+  };
+
+  const selected = [];
+  const lint = get("lint");
+  const typecheck = get("typecheck");
+  const test = get("test");
+  const testFast = get("testFast");
+  const build = get("build");
+
+  if (lint) selected.push({ key: `${scopeLabel}.lint`, cmd: lint });
+  if (typecheck) selected.push({ key: `${scopeLabel}.typecheck`, cmd: typecheck });
+  // Run full `test` when locally runnable; fall back to `testFast` when `test` is missing or CI-only
+  // so fast suites are never executed twice back-to-back.
+  if (test) selected.push({ key: `${scopeLabel}.test`, cmd: test });
+  else if (testFast) selected.push({ key: `${scopeLabel}.testFast`, cmd: testFast });
+  if (build) selected.push({ key: `${scopeLabel}.build`, cmd: build });
+
+  return selected;
+}
+
+/**
+ * Pure selector for locally runnable verification commands.
+ * Supports path-scoped monorepo `packages` (respecting `skip` and `ciOnly`) and flat root `commands`.
+ */
+export function selectVerificationCommands({ config = null, commands = null, changedFiles = null } = {}) {
+  const out = [];
+  const seenCmds = new Set();
+  const pushUnique = (entry) => {
+    if (seenCmds.has(entry.cmd)) return;
+    seenCmds.add(entry.cmd);
+    out.push(entry);
+  };
+
+  const packagesObj = config?.packages && typeof config.packages === "object" ? config.packages : null;
+  const packageEntries = packagesObj ? Object.entries(packagesObj) : [];
+
+  if (packageEntries.length > 0) {
+    const files = Array.isArray(changedFiles) ? changedFiles : null;
+    for (const [name, pkg] of packageEntries) {
+      if (!pkg || typeof pkg !== "object" || (typeof pkg.skip === "string" && pkg.skip.trim())) continue;
+      if (files && files.length > 0 && !files.some((f) => fileMatchesPackage(f, pkg.path))) continue;
+      for (const item of pickLocalCommandsFromBlock(pkg.commands, `packages.${name}`, pkg.ciOnly)) {
+        pushUnique(item);
+      }
+    }
+  }
+
+  const rootCommands = commands || config?.commands || null;
+  if (rootCommands) {
+    for (const item of pickLocalCommandsFromBlock(rootCommands, "commands", rootCommands.ciOnly)) {
+      pushUnique(item);
+    }
+  }
+
+  return out;
+}
+
+export function getChangedFiles({ worktreePath, baseRef }) {
+  try {
+    const out = execFileSync("git", ["-C", worktreePath, "diff", "--name-only", `${baseRef}...HEAD`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+export function runRepoVerificationCommands({ worktreePath, config = null, commands = null, changedFiles = null }) {
+  const selected = selectVerificationCommands({ config, commands, changedFiles });
   const ran = [];
-  for (const key of ordered) {
-    const cmd = commands[key];
-    if (typeof cmd !== "string" || !cmd.trim()) continue;
+  for (const item of selected) {
     try {
-      execFileSync("sh", ["-c", cmd], { cwd: worktreePath, stdio: "pipe", encoding: "utf8" });
-      ran.push(key);
+      execFileSync("sh", ["-c", item.cmd], { cwd: worktreePath, stdio: "pipe", encoding: "utf8" });
+      ran.push(item.key);
     } catch (error) {
       const stderr = String(error.stderr || error.stdout || error.message || "").trim().slice(-600);
-      return { ok: false, failedCheck: `commands.${key}`, detail: stderr || `Command "${cmd}" failed` };
+      return { ok: false, failedCheck: item.key, detail: stderr || `Command "${item.cmd}" failed` };
     }
   }
   return { ok: true, ran };
 }
 
-export function rebaseAndPushWorktree({ worktreePath, branch, baseRef, commands }) {
+export function rebaseAndPushWorktree({ worktreePath, branch, baseRef, config = null, commands = null }) {
   const remoteBranch = baseRef.startsWith("origin/") ? baseRef.slice("origin/".length) : baseRef;
   execFileSync("git", ["-C", worktreePath, "fetch", "origin", remoteBranch], { stdio: "pipe" });
   try {
@@ -155,7 +251,8 @@ export function rebaseAndPushWorktree({ worktreePath, branch, baseRef, commands 
     };
   }
 
-  const verify = runRepoVerificationCommands({ worktreePath, commands });
+  const changedFiles = getChangedFiles({ worktreePath, baseRef });
+  const verify = runRepoVerificationCommands({ worktreePath, config, commands, changedFiles });
   if (!verify.ok) return verify;
 
   execFileSync("git", ["-C", worktreePath, "push", "--force-with-lease", "origin", branch], { stdio: "pipe" });
@@ -172,6 +269,63 @@ export function mergePrByHead({ repoRoot, prNumber, headSha }) {
     ["pr", "merge", String(prNumber), "--squash", "--match-head-commit", headSha, "--delete-branch"],
     { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
+}
+
+export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, config, deps = {} }) {
+  const reviewCfg = config?.queue?.review;
+  const reviewers = Array.isArray(reviewCfg?.reviewers) ? reviewCfg.reviewers : [];
+  if (!reviewCfg || reviewCfg.mode === "none" || reviewers.length === 0) {
+    return { ok: true, skipped: true };
+  }
+
+  const headSha = pr?.headRefOid || ticket.headSha || "";
+  if (headSha && ticket.reviewedHeadSha === headSha) {
+    return { ok: true, cached: true };
+  }
+
+  const spawnReviewer = deps.spawnReviewerProcess || deps.spawnWorkerProcess || spawnWorkerProcess;
+
+  for (let i = 0; i < reviewers.length; i++) {
+    const reviewer = reviewers[i];
+    const prompt = buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer });
+    const logPath = store.reviewLogPath(ticket.id, headSha || "head", i);
+    const label = [reviewer.harness, reviewer.model].filter(Boolean).join(":");
+
+    const proc = spawnReviewer({
+      harness: reviewer.harness,
+      model: reviewer.model || "",
+      effort: reviewer.effort || "",
+      prompt,
+      worktreePath: ticket.worktreePath,
+      logPath,
+    });
+
+    const outcome = await proc.done;
+    const output = proc.readLog();
+    if (outcome.spawnError || outcome.exitCode !== 0) {
+      return {
+        ok: false,
+        failedCheck: `queue-review:${label}`,
+        reason: outcome.spawnError
+          ? `Reviewer ${label} failed to start: ${outcome.spawnError}`
+          : `Reviewer ${label} exited with code ${outcome.exitCode}`,
+      };
+    }
+
+    const parsed = parseReviewVerdict(output);
+    if (parsed.verdict !== "APPROVE") {
+      return {
+        ok: false,
+        failedCheck: `queue-review:${label}`,
+        reason:
+          parsed.verdict === "CHANGES_REQUESTED"
+            ? `Reviewer ${label} requested changes: ${parsed.summary}`
+            : `Reviewer ${label} did not emit REVIEW_VERDICT=APPROVE: ${parsed.summary}`,
+      };
+    }
+  }
+
+  return { ok: true, reviewedHeadSha: headSha };
 }
 
 export function formatEscalationComment({ ticket, reason, failedCheck }) {
@@ -206,6 +360,7 @@ export async function processPrSerial({
   const rebase = deps.rebaseAndPushWorktree || rebaseAndPushWorktree;
   const doMerge = deps.mergePrByHead || mergePrByHead;
   const removeWorktree = deps.cleanupWorktree || cleanupWorktree;
+  const reviewGate = deps.runQueueReviewGate || runQueueReviewGate;
 
   try {
     const mergeLevel = config.queue?.defaultMergeLevel || "B";
@@ -251,6 +406,7 @@ export async function processPrSerial({
         worktreePath: ticket.worktreePath,
         branch: ticket.branch,
         baseRef,
+        config,
         commands: config.commands,
       });
       if (!rebased.ok) {
@@ -264,9 +420,10 @@ export async function processPrSerial({
           failedCheck: rebased.failedCheck,
         });
       }
-      // Return to pr_open so CI runs on the freshly rebased head SHA before merging.
+      // Return to pr_open so CI and review gate run on the freshly rebased head SHA before merging.
       const updated = store.transitionTicket(ticket.id, "pr_open", {
         headSha: rebased.headSha,
+        reviewedHeadSha: null,
         lastError: null,
         lastFailedCheck: null,
       });
@@ -274,6 +431,26 @@ export async function processPrSerial({
     }
 
     if (decision.action === "merge") {
+      if (mergeLevel === "B") {
+        const reviewResult = await reviewGate({ store, ticket, issue, pr, baseRef, config, deps });
+        if (!reviewResult.ok) {
+          return await handleFailure({
+            store,
+            ticket: store.readTicket(ticket.id),
+            issue,
+            config,
+            tracker,
+            reason: reviewResult.reason,
+            failedCheck: reviewResult.failedCheck,
+          });
+        }
+        if (reviewResult.reviewedHeadSha) {
+          ticket = store.transitionTicket(ticket.id, "pr_open", {
+            reviewedHeadSha: reviewResult.reviewedHeadSha,
+          });
+        }
+      }
+
       store.transitionTicket(ticket.id, "merging", {
         prUrl: pr.url || ticket.prUrl,
         prNumber: pr.number || ticket.prNumber,
@@ -294,7 +471,7 @@ export async function processPrSerial({
       }
       const updated = store.transitionTicket(ticket.id, "merged", {
         prUrl: pr.url || ticket.prUrl,
-        prNumber: pr.number,
+        prNumber: pr.number || ticket.prNumber,
         headSha: pr.headRefOid,
         mergedAt: new Date().toISOString(),
         lastError: null,

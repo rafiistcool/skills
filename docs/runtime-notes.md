@@ -40,6 +40,12 @@ Measured with `node tools/build-check.mjs` and verified inside a live T3 Code An
 
 Verified from `agy --help`, `claude --help`, and `codex exec --help`:
 
-- **Antigravity:** `agy -p <prompt> --mode auto --output-format json --print-timeout <duration>` (optional: `--model`, `--effort`, `--output-format stream-json`, `--dangerously-skip-permissions`).
-- **Claude Code:** `claude -p <prompt> --output-format json --no-session-persistence` (optional: `--permission-mode`, `--dangerously-skip-permissions`, `--model`, `--effort`).
-- **Codex:** `codex exec -C <workdir> --json --ephemeral <prompt>` (optional: `--sandbox workspace-write`, `--approve-for-me`, `--model`, `-o <output-file>`).
+- **Antigravity:** `agy -p <prompt> --mode auto --output-format json --dangerously-skip-permissions` (optional: `--model <model>`, `--effort <level>`, `--print-timeout <duration>`).
+- **Claude Code:** `claude -p <prompt> --output-format json --no-session-persistence --dangerously-skip-permissions` (optional: `--model <model>`, `--effort <level>`, `--permission-mode`).
+- **Codex:** `codex exec -C <workdir> --json --ephemeral --sandbox workspace-write --approve-for-me` (optional: `-m <model>`, `-c model_reasoning_effort=<level>`, `-o <output-file>`).
+
+## Cross-provider reviews and monorepo verification
+
+- **Machine-local model and review routing (`~/.config/rafistack/config.json`):** Stores `defaultHarness`, `defaultModel`, `defaultEffort`, `roles`, and `reviews` (`interrogate`, `thermos`, `arena`, and `queueGate`). Committed `.agents/toolkit.json` keeps `queue.harness` empty by default so developers can freely switch providers and models per thread or per queue run (`--harness`, `--model`, `--effort`, `--review-harness`, `--review-model`).
+- **Interactive T3 Code sessions:** `/interrogate`, `/thermos`, and `/arena` read `~/.config/rafistack/config.json` and dispatch cross-provider seats via `delegate_task` (`orchestrator_capabilities` once first) when a seat targets another provider.
+- **Monorepo packages and `baseBranch`:** `.agents/toolkit.json` supports `queue.baseBranch` (for non-`main` integration lines) and path-scoped `packages` with `ciOnly` and `skip`, so workers and `merger.mjs` run only locally runnable checks for modified subfolders.

@@ -6,9 +6,12 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  applyGlobalConfig,
+  applyLocalOverrides,
   applyToolkit,
   detectRepo,
   resolveEffectiveConfig,
+  validateGlobalConfig,
   validateToolkitConfig,
 } from "./setup-repo.mjs";
 
@@ -186,9 +189,130 @@ test("validateToolkitConfig rejects invalid merge level, harness, provider, and 
   const errors = validateToolkitConfig({
     plugin: "wrong",
     tracker: { provider: "jira", team: 42, labels: { ready: "", blocked: "needs-human" } },
-    queue: { maxConcurrentSpecs: 0, maxConcurrentTickets: -1, defaultMergeLevel: "Z", harness: "vim" },
-    commands: { test: 123, testFast: "", lint: "", typecheck: "", build: "" },
+    queue: { maxConcurrentSpecs: 0, maxConcurrentTickets: -1, defaultMergeLevel: "Z", harness: "vim", effort: "ultra" },
+    commands: { test: 123, testFast: "", lint: "", typecheck: "", build: "", ciOnly: ["bogus"] },
+    packages: { web: { path: "", commands: { unknownKey: "x" }, ciOnly: ["nope"] } },
     checks: { languageChecks: [""] },
   });
-  assert.ok(errors.length >= 8, `expected >= 8 validation errors, got ${errors.length}: ${errors.join("; ")}`);
+  assert.ok(errors.length >= 12, `expected >= 12 validation errors, got ${errors.length}: ${errors.join("; ")}`);
+});
+
+test("detectRepo discovers polyglot monorepo subpackages and workspace containers", () => {
+  const dir = makeTempDir("rafistack-setup-mono-");
+  const fakeHome = makeTempDir("rafistack-setup-home-");
+  try {
+    initGitRepo(dir);
+    mkdirSync(join(dir, "web"), { recursive: true });
+    mkdirSync(join(dir, "backend"), { recursive: true });
+    mkdirSync(join(dir, "desktop"), { recursive: true });
+    mkdirSync(join(dir, "packages", "shared"), { recursive: true });
+
+    writeFileSync(
+      join(dir, "web", "package.json"),
+      JSON.stringify({
+        name: "web",
+        scripts: { test: "vitest run", lint: "eslint .", build: "vite build" },
+        devDependencies: { typescript: "^5.0.0", eslint: "^9.0.0" },
+      }),
+    );
+    writeFileSync(join(dir, "web", "tsconfig.json"), "{}");
+    writeFileSync(join(dir, "backend", "Cargo.toml"), '[workspace]\nmembers = ["api"]\n');
+    writeFileSync(join(dir, "desktop", "Cargo.toml"), '[package]\nname = "desktop"\n');
+    writeFileSync(
+      join(dir, "packages", "shared", "package.json"),
+      JSON.stringify({ name: "shared", scripts: { test: "node --test" } }),
+    );
+
+    const info = detectRepo(dir, { home: fakeHome, env: {} });
+    assert.equal(info.isMonorepo, true);
+    assert.deepEqual(info.stacks, ["node", "rust", "typescript"]);
+    const byName = Object.fromEntries(info.detectedPackages.map((p) => [p.name, p]));
+    assert.ok(byName.web);
+    assert.equal(byName.web.commands.test, "npm --prefix web test");
+    assert.equal(byName.web.commands.lint, "npm --prefix web run lint");
+    assert.equal(byName.web.commands.typecheck, "(cd web && npx tsc --noEmit)");
+    assert.ok(byName.backend);
+    assert.equal(byName.backend.commands.test, "(cd backend && cargo test)");
+    assert.ok(byName.desktop);
+    assert.ok(byName.shared);
+    assert.equal(byName.shared.path, "packages/shared");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("applyGlobalConfig, applyLocalOverrides, and resolveEffectiveConfig layer models, reviews, and provider-neutral toolkit", () => {
+  const dir = makeTempDir("rafistack-setup-global-");
+  const fakeHome = makeTempDir("rafistack-setup-home-");
+  try {
+    initGitRepo(dir);
+    const g1 = applyGlobalConfig(
+      {
+        language: "de",
+        defaultHarness: "claude",
+        defaultModel: "opus",
+        defaultEffort: "high",
+        roles: {
+          feature: { harness: "claude", model: "sonnet", effort: "high" },
+          quick: { harness: "antigravity", model: "gemini-4-neon", effort: "high" },
+        },
+        reviews: {
+          mode: "cross-provider",
+          interrogate: [
+            { harness: "claude", model: "opus", effort: "high" },
+            { harness: "antigravity", model: "gemini-4-neon", effort: "high" },
+          ],
+          queueGate: {
+            enabled: true,
+            reviewers: [{ harness: "antigravity", model: "gemini-4-neon", effort: "high" }],
+          },
+        },
+      },
+      { home: fakeHome, env: {} },
+    );
+    assert.equal(g1.changed, true);
+
+    // Committed toolkit leaves queue.harness empty so developers can switch providers freely.
+    const proj = applyToolkit(
+      dir,
+      {
+        tracker: { team: "GEL" },
+        queue: { baseBranch: "v0.17" },
+        packages: {
+          web: { path: "web", commands: { test: "npm --prefix web test" }, languageChecks: ["eslint"] },
+          desktop: { path: "desktop", skip: "Requires prebuilt libwebrtc" },
+        },
+      },
+      { home: fakeHome, env: {} },
+    );
+    assert.equal(proj.config.queue.harness, "");
+    assert.equal(proj.config.queue.baseBranch, "v0.17");
+
+    // Effective config inherits global worker and cross-provider queue review gate.
+    const eff1 = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
+    assert.equal(eff1.config.queue.harness, "claude");
+    assert.equal(eff1.config.queue.model, "opus");
+    assert.equal(eff1.config.queue.effort, "high");
+    assert.equal(eff1.config.queue.baseBranch, "v0.17");
+    assert.equal(eff1.config.queue.review.mode, "cross-provider");
+    assert.equal(eff1.config.queue.review.reviewers[0].harness, "antigravity");
+
+    // Local override switches this checkout to Antigravity Neon without touching committed toolkit.json.
+    const loc = applyLocalOverrides(
+      dir,
+      { queue: { harness: "antigravity", model: "gemini-4-neon" } },
+      { home: fakeHome, env: {} },
+    );
+    assert.equal(loc.changed, true);
+    const eff2 = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
+    assert.equal(eff2.config.queue.harness, "antigravity");
+    assert.equal(eff2.config.queue.model, "gemini-4-neon");
+
+    const badGlobal = validateGlobalConfig({ defaultHarness: "nope", defaultEffort: "insane", reviews: { mode: "bad" } });
+    assert.ok(badGlobal.length >= 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
 });

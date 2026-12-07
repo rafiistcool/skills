@@ -9,6 +9,7 @@ import {
   parsePrNumber,
   prepareWorktree,
   resolveBaseRef,
+  resolveEffectiveBaseBranch,
   spawnWorkerProcess,
 } from "./worker.mjs";
 
@@ -44,7 +45,11 @@ export function buildStatusReport({ store, config }) {
       maxConcurrentTickets: config.queue.maxConcurrentTickets,
     },
     mergeLevel: config.queue.defaultMergeLevel,
+    baseBranch: config.queue.baseBranch || "auto",
     harness: config.queue.harness,
+    model: config.queue.model || "default",
+    effort: config.queue.effort || "default",
+    review: config.queue.review || { mode: "none", reviewers: [] },
     tracker: config.tracker.provider,
     activeSpecs: [...activeSpecs],
     counts: {
@@ -61,9 +66,16 @@ export function buildStatusReport({ store, config }) {
 }
 
 export function formatMorningBrief(report) {
+  const runtimeLabel = [report.harness, report.model && report.model !== "default" ? report.model : null]
+    .filter(Boolean)
+    .join(":");
+  const reviewLabel =
+    report.review?.mode && report.review.mode !== "none" && report.review.reviewers?.length
+      ? `${report.review.mode}(${report.review.reviewers.map((r) => [r.harness, r.model].filter(Boolean).join(":")).join(",")})`
+      : "off";
   const lines = [
     `rafistack queue (${report.repoRoot})`,
-    `State: ${report.paused ? "PAUSED" : "ACTIVE"} | Merge level: ${report.mergeLevel} | Harness: ${report.harness} | Limits: ${report.limits.maxConcurrentSpecs} spec(s), ${report.limits.maxConcurrentTickets} ticket(s)`,
+    `State: ${report.paused ? "PAUSED" : "ACTIVE"} | Base: ${report.baseBranch || "auto"} | Merge level: ${report.mergeLevel} | Worker: ${runtimeLabel} | Review gate: ${reviewLabel} | Limits: ${report.limits.maxConcurrentSpecs} spec(s), ${report.limits.maxConcurrentTickets} ticket(s)`,
     `Active specs: ${report.activeSpecs.length ? report.activeSpecs.join(", ") : "none"}`,
     `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, running=${report.counts.running}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
   ];
@@ -107,6 +119,7 @@ export async function runSingleWorker({
   store,
   issue,
   config,
+  baseBranch = "",
   baseRef,
   tracker,
   maxRetries = 2,
@@ -158,6 +171,7 @@ export async function runSingleWorker({
   const prompt = buildWorkerPrompt({
     issue,
     branch: ticket.branch,
+    baseBranch,
     worktreePath: ticket.worktreePath,
     config,
     attempt,
@@ -166,6 +180,8 @@ export async function runSingleWorker({
 
   const proc = spawnWorker({
     harness: config.queue.harness,
+    model: config.queue.model || "",
+    effort: config.queue.effort || "",
     prompt,
     worktreePath: ticket.worktreePath,
     logPath,
@@ -252,7 +268,11 @@ export async function tickOnce({
   const issues = await tracker.fetchIssues();
   const issueById = new Map(issues.map((i) => [i.id, i]));
 
-  const defaultBranch = (deps.detectDefaultBranch || detectDefaultBranch)(store.repoRoot);
+  const defaultBranch = resolveEffectiveBaseBranch(
+    store.repoRoot,
+    config,
+    deps.detectDefaultBranch || detectDefaultBranch,
+  );
   const baseRef = dryRun ? defaultBranch : (deps.resolveBaseRef || resolveBaseRef)(store.repoRoot, defaultBranch);
 
   const mergeResults = [];
@@ -304,6 +324,7 @@ export async function tickOnce({
         store,
         issue,
         config,
+        baseBranch: defaultBranch,
         baseRef,
         tracker,
         maxRetries,

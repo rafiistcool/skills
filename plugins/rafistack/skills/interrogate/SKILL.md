@@ -37,6 +37,10 @@ Skip arena Phases C, D, and E. Adversaries find different failures, so the verdi
 - **Findings**: for each verified finding, the command, its output, how it breaks the intent, and the adversaries that found it. Say "no verified findings" when none survive.
 - **Dropped**: for each adversary, the count of dropped findings and why.
 
+## Cross-provider panel (T3 Code & `~/.config/rafistack/config.json`)
+
+Before falling back to single-provider seats, check `~/.config/rafistack/config.json` (`reviews.interrogate`, falling back to `reviews.default`) and any repo-local override in `.agents/toolkit.local.json`. When configured entries target another provider (such as `antigravity` from Claude Code, or `claude` from Antigravity) and the host exposes `delegate_task`, call `orchestrator_capabilities` once and dispatch each cross-provider seat via `delegate_task` with `role: "review"`, `isolation: "worktree"`, and the configured `target` (`providerInstanceId`, `model`, and effort option). Keep same-provider seats on the native subagent tool. When a requested provider or model is unavailable, report it and keep only the available configured seats rather than silently substituting another provider.
+
 ## Models
 
 Role defaults, stamped from `plugins/pstack/models.json` (edit there, rerun `tools/generate.mjs`). A matching role line in the `pstack-models.md` override sheet overrides each at runtime; `/setup-pstack` writes it and lists its path per runtime.

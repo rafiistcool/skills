@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
@@ -32,6 +32,11 @@ export function detectDefaultBranch(repoRoot) {
     }
   }
   return "main";
+}
+
+export function resolveEffectiveBaseBranch(repoRoot, config, detectFn = detectDefaultBranch) {
+  const configured = typeof config?.queue?.baseBranch === "string" ? config.queue.baseBranch.trim() : "";
+  return configured || detectFn(repoRoot);
 }
 
 export function resolveBaseRef(repoRoot, defaultBranch) {
@@ -79,12 +84,55 @@ export function cleanupWorktree({ repoRoot, worktreePath }) {
   }
 }
 
-export function buildWorkerPrompt({ issue, branch, worktreePath, config, attempt, previousError }) {
-  const commands = config.commands || {};
-  const cmdLines = Object.entries(commands)
-    .filter(([, cmd]) => typeof cmd === "string" && cmd.trim().length > 0)
-    .map(([name, cmd]) => `- ${name}: \`${cmd}\``);
+function formatVerificationBlock(config) {
+  const lines = [];
+  const packages = config?.packages && typeof config.packages === "object" ? Object.entries(config.packages) : [];
+  if (packages.length > 0) {
+    lines.push("- Run verification commands for every modified package (skip `ciOnly` commands locally and leave them to CI):");
+    for (const [name, pkg] of packages) {
+      if (pkg.skip) {
+        lines.push(`  - \`${name}\` (\`${pkg.path}\`): SKIP locally (${pkg.skip})`);
+        continue;
+      }
+      const ciOnly = new Set(Array.isArray(pkg.ciOnly) ? pkg.ciOnly : []);
+      const cmds = Object.entries(pkg.commands || {}).filter(
+        ([, cmd]) => typeof cmd === "string" && cmd.trim().length > 0,
+      );
+      if (!cmds.length) continue;
+      lines.push(`  - \`${name}\` (\`${pkg.path}\`):`);
+      for (const [key, cmd] of cmds) {
+        const tag = ciOnly.has(key) ? " [CI-only]" : "";
+        lines.push(`    - ${key}${tag}: \`${cmd}\``);
+      }
+    }
+  }
 
+  const commands = config?.commands || {};
+  const rootCiOnly = new Set(Array.isArray(commands.ciOnly) ? commands.ciOnly : []);
+  const rootCmdLines = ["lint", "typecheck", "testFast", "test", "build"]
+    .filter((key) => typeof commands[key] === "string" && commands[key].trim().length > 0)
+    .map((key) => {
+      const tag = rootCiOnly.has(key) ? " [CI-only]" : "";
+      return `  - ${key}${tag}: \`${commands[key]}\``;
+    });
+
+  if (rootCmdLines.length > 0) {
+    lines.push(
+      packages.length > 0
+        ? "- Root verification commands:"
+        : "- Run all configured local verification commands before pushing (leave `[CI-only]` commands to CI):",
+      ...rootCmdLines,
+    );
+  }
+
+  if (!lines.length) {
+    lines.push("- Run the repository's real test and build commands before pushing.");
+  }
+
+  return lines.join("\n");
+}
+
+export function buildWorkerPrompt({ issue, branch, baseBranch = "", worktreePath, config, attempt, previousError }) {
   const retryBlock = previousError
     ? [
         "",
@@ -93,6 +141,11 @@ export function buildWorkerPrompt({ issue, branch, worktreePath, config, attempt
         "Fix the root cause before opening or updating the PR.",
       ]
     : [];
+
+  const targetBase = baseBranch || config?.queue?.baseBranch || "";
+  const prInstruction = targetBase
+    ? `- Push \`${branch}\` and open one ready-for-review pull request (never draft) targeting \`${targetBase}\` referencing ${issue.id}.`
+    : `- Push \`${branch}\` and open one ready-for-review pull request (never draft) referencing ${issue.id}.`;
 
   return [
     `Read ${potetoModeDir}/worker.md before anything else.`,
@@ -112,10 +165,8 @@ export function buildWorkerPrompt({ issue, branch, worktreePath, config, attempt
     `- Work directly inside this isolated worktree: ${worktreePath}`,
     `- You are already on branch \`${branch}\`. Do not create nested git worktrees.`,
     "- Do not ask questions. Make reversible decisions and document tradeoffs in the PR body.",
-    cmdLines.length
-      ? `- Run all configured verification commands before pushing:\n${cmdLines.join("\n")}`
-      : "- Run the repository's real test and build commands before pushing.",
-    `- Push \`${branch}\` and open one ready-for-review pull request (never draft) referencing ${issue.id}.`,
+    formatVerificationBlock(config),
+    prInstruction,
     "- Do not merge the pull request. The queue runner handles serial merging.",
     "- End your final response with a line in the exact form: `PR_URL=<pull-request-url>`.",
   ]
@@ -123,33 +174,66 @@ export function buildWorkerPrompt({ issue, branch, worktreePath, config, attempt
     .join("\n");
 }
 
-export function buildRuntimeInvocation({ harness, prompt, worktreePath }) {
+export function buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }) {
+  const roleLabel = reviewer?.role ? ` (${reviewer.role})` : "";
+  return [
+    `Read ${potetoModeDir}/worker.md before anything else.`,
+    "",
+    `## Independent PR Review${roleLabel}`,
+    `Review PR #${pr?.number || ticket.prNumber || "unknown"} for ticket ${ticket.id}: ${issue?.title || ticket.title}`,
+    pr?.url ? `PR URL: ${pr.url}` : "",
+    `Diff range: \`git diff ${baseRef}...HEAD\``,
+    "",
+    "## Instructions",
+    "- Inspect the full diff and changed files. Do not modify tracked files, commit, or merge.",
+    "- Focus on real bugs, regressions, security issues, missing edge cases, and violations of the ticket intent.",
+    "- Ignore pure style nits or speculative future risks.",
+    "- Verify any non-trivial concern against the actual code (or run a read-only check/test).",
+    "- End your final response with an exact verdict line:",
+    "  - `REVIEW_VERDICT=APPROVE` when no blocking issues exist",
+    "  - `REVIEW_VERDICT=CHANGES_REQUESTED` followed by concise bullet findings with file paths and line numbers when blocking issues exist.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function parseReviewVerdict(text) {
+  if (!text) return { verdict: "UNKNOWN", summary: "Empty reviewer output" };
+  const matches = [...String(text).matchAll(/REVIEW_VERDICT=(APPROVE|CHANGES_REQUESTED)/g)];
+  if (!matches.length) {
+    return { verdict: "UNKNOWN", summary: String(text).trim().slice(-500) };
+  }
+  const last = matches[matches.length - 1];
+  const verdict = last[1];
+  const tail = String(text).slice(last.index + last[0].length).trim();
+  const summary = tail || String(text).trim().slice(-500);
+  return { verdict, summary: summary.slice(0, 800) };
+}
+
+export function buildRuntimeInvocation({ harness, model = "", effort = "", prompt, worktreePath }) {
+  const trimmedModel = typeof model === "string" ? model.trim() : "";
+  const trimmedEffort = typeof effort === "string" ? effort.trim() : "";
+
   switch (harness) {
-    case "antigravity":
-      return {
-        bin: "agy",
-        args: ["-p", prompt, "--mode", "auto", "--output-format", "json", "--dangerously-skip-permissions"],
-      };
-    case "claude":
-      return {
-        bin: "claude",
-        args: ["-p", prompt, "--output-format", "json", "--no-session-persistence", "--dangerously-skip-permissions"],
-      };
-    case "codex":
-      return {
-        bin: "codex",
-        args: [
-          "exec",
-          "-C",
-          worktreePath,
-          "--json",
-          "--ephemeral",
-          "--sandbox",
-          "workspace-write",
-          "--approve-for-me",
-          prompt,
-        ],
-      };
+    case "antigravity": {
+      const args = ["-p", prompt, "--mode", "auto", "--output-format", "json", "--dangerously-skip-permissions"];
+      if (trimmedModel) args.push("--model", trimmedModel);
+      if (trimmedEffort) args.push("--effort", trimmedEffort);
+      return { bin: "agy", args };
+    }
+    case "claude": {
+      const args = ["-p", prompt, "--output-format", "json", "--no-session-persistence", "--dangerously-skip-permissions"];
+      if (trimmedModel) args.push("--model", trimmedModel);
+      if (trimmedEffort) args.push("--effort", trimmedEffort);
+      return { bin: "claude", args };
+    }
+    case "codex": {
+      const args = ["exec", "-C", worktreePath, "--json", "--ephemeral", "--sandbox", "workspace-write", "--approve-for-me"];
+      if (trimmedModel) args.push("-m", trimmedModel);
+      if (trimmedEffort) args.push("-c", `model_reasoning_effort=${trimmedEffort}`);
+      args.push(prompt);
+      return { bin: "codex", args };
+    }
     default:
       throw new Error(`Unsupported queue harness: ${harness}`);
   }
@@ -184,9 +268,9 @@ export function lookupPrByBranch({ repoRoot, branch }) {
   return null;
 }
 
-export function spawnWorkerProcess({ harness, prompt, worktreePath, logPath, env = process.env }) {
+export function spawnWorkerProcess({ harness, model = "", effort = "", prompt, worktreePath, logPath, env = process.env }) {
   mkdirSync(dirname(logPath), { recursive: true });
-  const { bin, args } = buildRuntimeInvocation({ harness, prompt, worktreePath });
+  const { bin, args } = buildRuntimeInvocation({ harness, model, effort, prompt, worktreePath });
   const logFd = openSync(logPath, "w");
   const child = spawn(bin, args, {
     cwd: worktreePath,

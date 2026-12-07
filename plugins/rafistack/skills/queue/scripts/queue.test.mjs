@@ -5,12 +5,18 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
-import { evaluateMergeGate, processPrSerial } from "./merger.mjs";
+import { evaluateMergeGate, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, formatMorningBrief, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore } from "./state.mjs";
 import { createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
-import { buildRuntimeInvocation, buildWorkerPrompt, extractPrUrl } from "./worker.mjs";
+import {
+  buildRuntimeInvocation,
+  buildWorkerPrompt,
+  extractPrUrl,
+  parseReviewVerdict,
+  resolveEffectiveBaseBranch,
+} from "./worker.mjs";
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -300,4 +306,178 @@ test("buildWorkerPrompt starts with worker.md kickoff and buildRuntimeInvocation
   assert.equal(buildRuntimeInvocation({ harness: "antigravity", prompt: "hi", worktreePath: "/tmp/w" }).bin, "agy");
   assert.equal(buildRuntimeInvocation({ harness: "claude", prompt: "hi", worktreePath: "/tmp/w" }).bin, "claude");
   assert.equal(buildRuntimeInvocation({ harness: "codex", prompt: "hi", worktreePath: "/tmp/w" }).bin, "codex");
+
+  const agyWithModel = buildRuntimeInvocation({
+    harness: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+    prompt: "hi",
+    worktreePath: "/tmp/w",
+  });
+  assert.ok(agyWithModel.args.includes("--model"));
+  assert.ok(agyWithModel.args.includes("gemini-4-neon"));
+  assert.ok(agyWithModel.args.includes("--effort"));
+  assert.ok(agyWithModel.args.includes("high"));
+
+  const claudeWithModel = buildRuntimeInvocation({
+    harness: "claude",
+    model: "fable",
+    effort: "xhigh",
+    prompt: "hi",
+    worktreePath: "/tmp/w",
+  });
+  assert.ok(claudeWithModel.args.includes("--model"));
+  assert.ok(claudeWithModel.args.includes("fable"));
+  assert.ok(claudeWithModel.args.includes("--effort"));
+  assert.ok(claudeWithModel.args.includes("xhigh"));
+
+  const codexWithModel = buildRuntimeInvocation({
+    harness: "codex",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    prompt: "hi",
+    worktreePath: "/tmp/w",
+  });
+  assert.ok(codexWithModel.args.includes("-m"));
+  assert.ok(codexWithModel.args.includes("gpt-6.2-sol"));
+  assert.ok(codexWithModel.args.includes("model_reasoning_effort=high"));
+});
+
+test("selectVerificationCommands scopes monorepo packages by changed paths, skips ciOnly/skip, and avoids double test runs", () => {
+  const config = makeConfig({
+    packages: {
+      web: {
+        path: "web",
+        commands: {
+          lint: "npm --prefix web run lint",
+          typecheck: "cd web && npx tsc --noEmit",
+          testFast: "npm --prefix web test",
+          test: "npm --prefix web test && npm --prefix web run test:checks",
+          build: "npm --prefix web run build",
+        },
+      },
+      backend: {
+        path: "backend",
+        commands: {
+          lint: "(cd backend && cargo clippy --all-targets)",
+          test: "sh backend/build/run-native-ci.sh test",
+        },
+        ciOnly: ["test"],
+      },
+      desktop: {
+        path: "desktop",
+        skip: "Requires prebuilt libwebrtc",
+        commands: { test: "cargo test" },
+      },
+    },
+  });
+
+  // Web-only change runs only web commands, and runs `test` instead of duplicating `testFast` + `test`.
+  const webOnly = selectVerificationCommands({ config, changedFiles: ["web/src/App.tsx"] });
+  assert.deepEqual(
+    webOnly.map((c) => c.key),
+    ["packages.web.lint", "packages.web.typecheck", "packages.web.test", "packages.web.build"],
+  );
+
+  // Backend + desktop change runs backend lint, skips backend ciOnly test, and skips desktop entirely.
+  const backendDesktop = selectVerificationCommands({
+    config,
+    changedFiles: ["backend/src/main.rs", "desktop/src/lib.rs"],
+  });
+  assert.deepEqual(
+    backendDesktop.map((c) => c.key),
+    ["packages.backend.lint"],
+  );
+
+  // Explicit baseBranch overrides auto-detected default branch.
+  assert.equal(
+    resolveEffectiveBaseBranch("/tmp/repo", makeConfig({ queue: { baseBranch: "v0.17" } }), () => "main"),
+    "v0.17",
+  );
+  assert.equal(resolveEffectiveBaseBranch("/tmp/repo", makeConfig(), () => "main"), "main");
+});
+
+test("runQueueReviewGate enforces cross-provider review verdict and caches approval per headSha", async () => {
+  const dir = makeTempDir("rafistack-q-review-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const ticket = store.createTicket({ id: "GEL-1", specId: "SPEC-1", title: "Fix auth", maxRetries: 2 });
+    store.transitionTicket("GEL-1", "running", { attempt: 1 });
+    const openTicket = store.transitionTicket("GEL-1", "pr_open", {
+      prUrl: "https://github.com/acme/repo/pull/99",
+      prNumber: 99,
+      headSha: "abc123",
+    });
+
+    const config = makeConfig({
+      queue: {
+        harness: "claude",
+        defaultMergeLevel: "B",
+        review: {
+          mode: "cross-provider",
+          reviewers: [{ harness: "antigravity", model: "gemini-4-neon", effort: "high" }],
+        },
+      },
+    });
+
+    const calls = [];
+    const makeSpawner = (verdictText) => ({ harness, model, effort, logPath }) => {
+      calls.push({ harness, model, effort });
+      mkdirSync(join(dir, "state", "logs"), { recursive: true });
+      writeFileSync(logPath, verdictText);
+      return {
+        pid: 4321,
+        done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null }),
+        readLog: () => verdictText,
+      };
+    };
+
+    // Reviewer requests changes -> gate fails.
+    const rejected = await runQueueReviewGate({
+      store,
+      ticket: openTicket,
+      issue: { id: "GEL-1", title: "Fix auth" },
+      pr: { number: 99, url: openTicket.prUrl, headRefOid: "abc123" },
+      baseRef: "origin/v0.17",
+      config,
+      deps: { spawnReviewerProcess: makeSpawner("Missing null check\nREVIEW_VERDICT=CHANGES_REQUESTED\n- src/auth.ts:12\n") },
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.failedCheck, "queue-review:antigravity:gemini-4-neon");
+    assert.equal(calls[0].harness, "antigravity");
+    assert.equal(calls[0].model, "gemini-4-neon");
+
+    // Reviewer approves -> gate passes and returns reviewedHeadSha.
+    const approved = await runQueueReviewGate({
+      store,
+      ticket: openTicket,
+      issue: { id: "GEL-1", title: "Fix auth" },
+      pr: { number: 99, url: openTicket.prUrl, headRefOid: "abc123" },
+      baseRef: "origin/v0.17",
+      config,
+      deps: { spawnReviewerProcess: makeSpawner("Looks solid.\nREVIEW_VERDICT=APPROVE\n") },
+    });
+    assert.equal(approved.ok, true);
+    assert.equal(approved.reviewedHeadSha, "abc123");
+
+    // Already-reviewed headSha is cached without re-invoking reviewer.
+    const callsBefore = calls.length;
+    const cached = await runQueueReviewGate({
+      store,
+      ticket: { ...openTicket, reviewedHeadSha: "abc123" },
+      issue: { id: "GEL-1", title: "Fix auth" },
+      pr: { number: 99, url: openTicket.prUrl, headRefOid: "abc123" },
+      baseRef: "origin/v0.17",
+      config,
+      deps: { spawnReviewerProcess: makeSpawner("REVIEW_VERDICT=CHANGES_REQUESTED") },
+    });
+    assert.equal(cached.ok, true);
+    assert.equal(cached.cached, true);
+    assert.equal(calls.length, callsBefore);
+
+    assert.equal(parseReviewVerdict("ok\nREVIEW_VERDICT=APPROVE").verdict, "APPROVE");
+    assert.equal(parseReviewVerdict("no tag").verdict, "UNKNOWN");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

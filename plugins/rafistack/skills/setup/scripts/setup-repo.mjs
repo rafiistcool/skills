@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -12,12 +12,55 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const VALID_PROVIDERS = new Set(["linear", "github", "local"]);
 export const VALID_MERGE_LEVELS = new Set(["A", "B", "C"]);
 export const VALID_HARNESSES = new Set(["antigravity", "claude", "codex"]);
+export const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+export const VALID_REVIEW_MODES = new Set(["none", "single", "cross-provider", "panel"]);
+export const COMMAND_KEYS = Object.freeze(["test", "testFast", "lint", "typecheck", "build"]);
+
+const IGNORED_SUBDIRS = new Set([
+  ".git",
+  "node_modules",
+  "target",
+  "dist",
+  "build",
+  "out",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  ".cache",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "vendor",
+  ".claude",
+  ".agents",
+  ".gemini",
+  ".codex",
+  ".scratch",
+  ".audit",
+  "coverage",
+  "docs",
+  "doc",
+  "scripts",
+  "testdata",
+  "fixtures",
+]);
+
+const WORKSPACE_CONTAINERS = new Set([
+  "packages",
+  "apps",
+  "services",
+  "libs",
+  "crates",
+  "modules",
+  "clients",
+  "workers",
+]);
 
 export const DEFAULT_TOOLKIT = Object.freeze({
   plugin: "rafistack",
@@ -30,10 +73,17 @@ export const DEFAULT_TOOLKIT = Object.freeze({
     },
   },
   queue: {
+    baseBranch: "",
     maxConcurrentSpecs: 1,
     maxConcurrentTickets: 5,
     defaultMergeLevel: "B",
-    harness: "antigravity",
+    harness: "",
+    model: "",
+    effort: "",
+    review: {
+      mode: "none",
+      reviewers: [],
+    },
   },
   commands: {
     test: "",
@@ -41,10 +91,32 @@ export const DEFAULT_TOOLKIT = Object.freeze({
     lint: "",
     typecheck: "",
     build: "",
+    ciOnly: [],
   },
+  packages: {},
   checks: {
     languageChecks: [],
   },
+});
+
+export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
+  language: "en",
+  defaultHarness: "antigravity",
+  defaultModel: "",
+  defaultEffort: "",
+  roles: {},
+  reviews: {
+    mode: "none",
+    default: [],
+    interrogate: [],
+    thermos: [],
+    arena: [],
+    queueGate: {
+      enabled: false,
+      reviewers: [],
+    },
+  },
+  modelOverrides: {},
 });
 
 const LOCAL_OVERRIDE_REL = ".agents/toolkit.local.json";
@@ -86,23 +158,35 @@ export function resolveRepoRoot(cwd) {
   return start;
 }
 
-function detectNodePackageManager(repoRoot, pkg) {
+function detectNodePackageManager(dir, pkg, fallbackPm = null) {
   if (typeof pkg?.packageManager === "string") {
     const pm = pkg.packageManager.split("@")[0].trim();
     if (["pnpm", "bun", "yarn", "npm"].includes(pm)) return pm;
   }
-  if (existsSync(join(repoRoot, "pnpm-lock.yaml"))) return "pnpm";
-  if (existsSync(join(repoRoot, "bun.lock")) || existsSync(join(repoRoot, "bun.lockb"))) return "bun";
-  if (existsSync(join(repoRoot, "yarn.lock"))) return "yarn";
-  if (existsSync(join(repoRoot, "package-lock.json"))) return "npm";
-  return "npm";
+  if (existsSync(join(dir, "pnpm-lock.yaml"))) return "pnpm";
+  if (existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"))) return "bun";
+  if (existsSync(join(dir, "yarn.lock"))) return "yarn";
+  if (existsSync(join(dir, "package-lock.json"))) return "npm";
+  return fallbackPm || "npm";
 }
 
-function formatRunScript(pm, scriptName) {
-  if (pm === "yarn") return `yarn ${scriptName}`;
-  if (pm === "pnpm") return `pnpm ${scriptName}`;
-  if (pm === "bun") return `bun run ${scriptName}`;
-  return scriptName === "test" ? "npm test" : `npm run ${scriptName}`;
+function formatRunScript(pm, scriptName, relPath = "") {
+  const prefix = relPath ? relPath.replace(/\\/g, "/") : "";
+  if (!prefix) {
+    if (pm === "yarn") return `yarn ${scriptName}`;
+    if (pm === "pnpm") return `pnpm ${scriptName}`;
+    if (pm === "bun") return `bun run ${scriptName}`;
+    return scriptName === "test" ? "npm test" : `npm run ${scriptName}`;
+  }
+  if (pm === "yarn") return `yarn --cwd ${prefix} ${scriptName}`;
+  if (pm === "pnpm") return `pnpm --dir ${prefix} ${scriptName}`;
+  if (pm === "bun") return `bun --cwd ${prefix} run ${scriptName}`;
+  return scriptName === "test" ? `npm --prefix ${prefix} test` : `npm --prefix ${prefix} run ${scriptName}`;
+}
+
+function wrapInSubdir(relPath, cmd) {
+  if (!relPath) return cmd;
+  return `(cd ${relPath.replace(/\\/g, "/")} && ${cmd})`;
 }
 
 function pickScript(scripts, candidates) {
@@ -115,8 +199,8 @@ function pickScript(scripts, candidates) {
   return null;
 }
 
-function detectMakefileTargets(repoRoot) {
-  const makefile = join(repoRoot, "Makefile");
+function detectMakefileTargets(dir) {
+  const makefile = join(dir, "Makefile");
   if (!existsSync(makefile)) return new Set();
   const content = readFileSync(makefile, "utf8");
   const targets = new Set();
@@ -125,6 +209,323 @@ function detectMakefileTargets(repoRoot) {
     if (match && !match[1].startsWith(".")) targets.add(match[1]);
   }
   return targets;
+}
+
+function detectDirectoryStack(dir, { relPath = "", inheritedNodePm = null } = {}) {
+  const stacks = new Set();
+  let packageManager = null;
+  const commands = { test: "", testFast: "", lint: "", typecheck: "", build: "" };
+  const languageChecks = new Set();
+
+  // Node / TypeScript
+  const pkgResult = readJsonIfExists(join(dir, "package.json"));
+  if (pkgResult.exists && isPlainObject(pkgResult.data)) {
+    const pkg = pkgResult.data;
+    stacks.add("node");
+    packageManager = detectNodePackageManager(dir, pkg, inheritedNodePm);
+    const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+    if (existsSync(join(dir, "tsconfig.json")) || "typescript" in deps) {
+      stacks.add("typescript");
+      languageChecks.add("tsc");
+    }
+    if (
+      "eslint" in deps ||
+      existsSync(join(dir, "eslint.config.js")) ||
+      existsSync(join(dir, "eslint.config.mjs")) ||
+      existsSync(join(dir, "eslint.config.ts")) ||
+      existsSync(join(dir, ".eslintrc.json")) ||
+      existsSync(join(dir, ".eslintrc.cjs"))
+    ) {
+      languageChecks.add("eslint");
+    }
+    if ("@biomejs/biome" in deps || existsSync(join(dir, "biome.json")) || existsSync(join(dir, "biome.jsonc"))) {
+      languageChecks.add("biome");
+    }
+    if ("oxlint" in deps) languageChecks.add("oxlint");
+    if ("prettier" in deps) languageChecks.add("prettier");
+
+    const scripts = pkg.scripts;
+    const testScript = pickScript(scripts, ["test", "test:all", "check"]);
+    const testFastScript = pickScript(scripts, ["test:unit", "test:fast", "test:quick"]);
+    const lintScript = pickScript(scripts, ["lint", "lint:check"]);
+    const typecheckScript = pickScript(scripts, ["typecheck", "type-check", "check-types", "tsc"]);
+    const buildScript = pickScript(scripts, ["build", "compile"]);
+
+    if (testScript && !/no test specified/i.test(scripts[testScript])) {
+      commands.test = formatRunScript(packageManager, testScript, relPath);
+    }
+    if (testFastScript) commands.testFast = formatRunScript(packageManager, testFastScript, relPath);
+    if (lintScript) commands.lint = formatRunScript(packageManager, lintScript, relPath);
+    if (typecheckScript) {
+      commands.typecheck = formatRunScript(packageManager, typecheckScript, relPath);
+    } else if (stacks.has("typescript") && existsSync(join(dir, "tsconfig.json"))) {
+      commands.typecheck = wrapInSubdir(relPath, "npx tsc --noEmit");
+    }
+    if (buildScript) commands.build = formatRunScript(packageManager, buildScript, relPath);
+  } else if (!relPath && existsSync(join(dir, "tools", "build-check.mjs"))) {
+    stacks.add("node");
+    commands.test = "node tools/build-check.mjs";
+    commands.build = "node tools/build-check.mjs";
+  }
+
+  // Python
+  if (existsSync(join(dir, "pyproject.toml")) || existsSync(join(dir, "requirements.txt"))) {
+    stacks.add("python");
+    const pyproject = existsSync(join(dir, "pyproject.toml"))
+      ? readFileSync(join(dir, "pyproject.toml"), "utf8")
+      : "";
+    if (!packageManager) {
+      if (existsSync(join(dir, "uv.lock"))) packageManager = "uv";
+      else if (existsSync(join(dir, "poetry.lock"))) packageManager = "poetry";
+      else packageManager = "pip";
+    }
+    const runner = packageManager === "uv" ? "uv run " : packageManager === "poetry" ? "poetry run " : "";
+    if (!commands.test && (/pytest/i.test(pyproject) || existsSync(join(dir, "tests")))) {
+      commands.test = wrapInSubdir(relPath, `${runner}pytest`);
+    }
+    if (/ruff/i.test(pyproject) || existsSync(join(dir, "ruff.toml"))) {
+      languageChecks.add("ruff");
+      if (!commands.lint) commands.lint = wrapInSubdir(relPath, `${runner}ruff check .`);
+    }
+    if (/mypy/i.test(pyproject)) {
+      languageChecks.add("mypy");
+      if (!commands.typecheck) commands.typecheck = wrapInSubdir(relPath, `${runner}mypy .`);
+    }
+    if (/pyright/i.test(pyproject) || existsSync(join(dir, "pyrightconfig.json"))) {
+      languageChecks.add("pyright");
+      if (!commands.typecheck) commands.typecheck = wrapInSubdir(relPath, `${runner}pyright`);
+    }
+  }
+
+  // Rust
+  if (existsSync(join(dir, "Cargo.toml"))) {
+    stacks.add("rust");
+    if (!packageManager) packageManager = "cargo";
+    languageChecks.add("clippy");
+    languageChecks.add("rustfmt");
+    if (!commands.test) commands.test = wrapInSubdir(relPath, "cargo test");
+    if (!commands.lint) commands.lint = wrapInSubdir(relPath, "cargo clippy --all-targets");
+    if (!commands.typecheck) commands.typecheck = wrapInSubdir(relPath, "cargo check --all-targets");
+    if (!commands.build) commands.build = wrapInSubdir(relPath, "cargo build");
+  }
+
+  // Go
+  if (existsSync(join(dir, "go.mod"))) {
+    stacks.add("go");
+    if (!packageManager) packageManager = "go";
+    languageChecks.add("go-vet");
+    languageChecks.add("gofmt");
+    if (!commands.test) commands.test = wrapInSubdir(relPath, "go test ./...");
+    if (!commands.lint) commands.lint = wrapInSubdir(relPath, "go vet ./...");
+    if (!commands.build) commands.build = wrapInSubdir(relPath, "go build ./...");
+  }
+
+  // Makefile fallbacks
+  const makeTargets = detectMakefileTargets(dir);
+  const makePrefix = relPath ? `make -C ${relPath.replace(/\\/g, "/")} ` : "make ";
+  if (!commands.test && makeTargets.has("test")) commands.test = `${makePrefix}test`;
+  if (!commands.lint && makeTargets.has("lint")) commands.lint = `${makePrefix}lint`;
+  if (!commands.typecheck && makeTargets.has("typecheck")) commands.typecheck = `${makePrefix}typecheck`;
+  if (!commands.build && makeTargets.has("build")) commands.build = `${makePrefix}build`;
+
+  return {
+    stacks: [...stacks].sort(),
+    packageManager,
+    commands,
+    languageChecks: [...languageChecks].sort(),
+  };
+}
+
+function expandWorkspacePatterns(root, patterns) {
+  const dirs = [];
+  for (const raw of patterns) {
+    if (typeof raw !== "string") continue;
+    const cleaned = raw.trim().replace(/^\.\//, "").replace(/\/$/, "");
+    if (!cleaned || cleaned.startsWith("!")) continue;
+    if (cleaned.endsWith("/*")) {
+      const parent = join(root, cleaned.slice(0, -2));
+      if (!existsSync(parent) || !statSync(parent).isDirectory()) continue;
+      for (const entry of readdirSync(parent, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith(".") || IGNORED_SUBDIRS.has(entry.name)) continue;
+        dirs.push(join(parent, entry.name));
+      }
+    } else if (!cleaned.includes("*")) {
+      const full = join(root, cleaned);
+      if (existsSync(full) && statSync(full).isDirectory()) dirs.push(full);
+    }
+  }
+  return dirs;
+}
+
+function collectDeclaredWorkspaces(root) {
+  const patterns = [];
+
+  const rootPkg = readJsonIfExists(join(root, "package.json"));
+  if (rootPkg.exists && isPlainObject(rootPkg.data)) {
+    const ws = rootPkg.data.workspaces;
+    if (Array.isArray(ws)) patterns.push(...ws);
+    else if (isPlainObject(ws) && Array.isArray(ws.packages)) patterns.push(...ws.packages);
+  }
+
+  const pnpmWsPath = join(root, "pnpm-workspace.yaml");
+  if (existsSync(pnpmWsPath)) {
+    const content = readFileSync(pnpmWsPath, "utf8");
+    for (const line of content.split(/\r?\n/)) {
+      const match = /^\s*-\s*['"]?([^'"#\s]+)['"]?/.exec(line);
+      if (match) patterns.push(match[1]);
+    }
+  }
+
+  const cargoPath = join(root, "Cargo.toml");
+  if (existsSync(cargoPath)) {
+    const content = readFileSync(cargoPath, "utf8");
+    const wsMatch = /\[workspace\][\s\S]*?members\s*=\s*\[([\s\S]*?)\]/.exec(content);
+    if (wsMatch) {
+      for (const m of wsMatch[1].matchAll(/["']([^"']+)["']/g)) {
+        patterns.push(m[1]);
+      }
+    }
+  }
+
+  return expandWorkspacePatterns(root, patterns);
+}
+
+function detectSubpackages(root, rootNodePm) {
+  const candidateDirs = new Set();
+
+  // 1. Declared workspaces (package.json, pnpm-workspace.yaml, Cargo.toml)
+  for (const dir of collectDeclaredWorkspaces(root)) {
+    candidateDirs.add(resolve(dir));
+  }
+
+  // 2. Depth-1 subdirectories and depth-2 children inside conventional monorepo containers
+  let topEntries = [];
+  try {
+    topEntries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    topEntries = [];
+  }
+  for (const entry of topEntries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".") || IGNORED_SUBDIRS.has(entry.name)) continue;
+    const childDir = join(root, entry.name);
+    candidateDirs.add(resolve(childDir));
+    if (WORKSPACE_CONTAINERS.has(entry.name)) {
+      try {
+        for (const grand of readdirSync(childDir, { withFileTypes: true })) {
+          if (!grand.isDirectory() || grand.name.startsWith(".") || IGNORED_SUBDIRS.has(grand.name)) continue;
+          candidateDirs.add(resolve(join(childDir, grand.name)));
+        }
+      } catch {
+        // Ignore unreadable nested directories.
+      }
+    }
+  }
+
+  const packages = [];
+  const usedNames = new Set();
+
+  for (const dir of [...candidateDirs].sort()) {
+    const rel = relative(root, dir).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("..")) continue;
+    const info = detectDirectoryStack(dir, { relPath: rel, inheritedNodePm: rootNodePm });
+    const hasAnyCommand = Object.values(info.commands).some((cmd) => cmd.length > 0);
+    if (info.stacks.length === 0 && !hasAnyCommand) continue;
+
+    let name = basename(rel);
+    if (usedNames.has(name)) {
+      name = rel.replace(/\//g, "-");
+    }
+    usedNames.add(name);
+
+    packages.push({
+      name,
+      path: rel,
+      stacks: info.stacks,
+      packageManager: info.packageManager,
+      commands: info.commands,
+      languageChecks: info.languageChecks,
+    });
+  }
+
+  return packages;
+}
+
+function detectGitInfo(repoRoot) {
+  const result = {
+    isGitRepo: false,
+    currentBranch: null,
+    defaultBranch: null,
+    remoteBranches: [],
+  };
+  try {
+    const head = execFileSync("git", ["-C", repoRoot, "rev-parse", "--abbrev-ref", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    result.isGitRepo = true;
+    result.currentBranch = head && head !== "HEAD" ? head : null;
+  } catch {
+    return result;
+  }
+
+  try {
+    const sym = execFileSync("git", ["-C", repoRoot, "symbolic-ref", "refs/remotes/origin/HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (sym.startsWith("refs/remotes/origin/")) {
+      result.defaultBranch = sym.slice("refs/remotes/origin/".length);
+    }
+  } catch {
+    for (const candidate of ["main", "master"]) {
+      try {
+        execFileSync("git", ["-C", repoRoot, "show-ref", "--verify", "--quiet", `refs/heads/${candidate}`], {
+          stdio: "ignore",
+        });
+        result.defaultBranch = candidate;
+        break;
+      } catch {
+        // Try next candidate.
+      }
+    }
+  }
+
+  try {
+    const out = execFileSync(
+      "git",
+      ["-C", repoRoot, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/origin"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    result.remoteBranches = out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && line !== "origin" && line !== "origin/HEAD")
+      .map((line) => (line.startsWith("origin/") ? line.slice("origin/".length) : line))
+      .slice(0, 20);
+  } catch {
+    // No remote configured.
+  }
+
+  return result;
+}
+
+function detectInstalledHarnesses({ home = homedir(), env = process.env } = {}) {
+  const bins = { antigravity: "agy", claude: "claude", codex: "codex" };
+  const installed = [];
+  for (const [name, bin] of Object.entries(bins)) {
+    const res = spawnSync("which", [bin], { encoding: "utf8" });
+    if (res.status === 0 && res.stdout.trim()) installed.push(name);
+  }
+  const claudeDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  const codexDir = env.CODEX_HOME || join(home, ".codex");
+  const pstackSheets = {
+    claude: existsSync(join(claudeDir, "pstack-models.md")) ? join(claudeDir, "pstack-models.md") : null,
+    antigravity: existsSync(join(home, ".gemini", "config", "pstack-models.md"))
+      ? join(home, ".gemini", "config", "pstack-models.md")
+      : null,
+    codex: existsSync(join(codexDir, "pstack-models.md")) ? join(codexDir, "pstack-models.md") : null,
+  };
+  return { installed, pstackSheets };
 }
 
 function detectGitHooks(repoRoot) {
@@ -177,109 +578,16 @@ function isLocalOverrideIgnored(repoRoot) {
 
 export function detectRepo(repoRoot, { home = homedir(), env = process.env } = {}) {
   const root = resolveRepoRoot(repoRoot);
-  const stacks = new Set();
-  let packageManager = null;
-  const detectedCommands = { test: "", testFast: "", lint: "", typecheck: "", build: "" };
-  const languageChecks = new Set();
+  const rootInfo = detectDirectoryStack(root);
+  const rootNodePm = rootInfo.stacks.includes("node") ? rootInfo.packageManager : null;
+  const detectedPackages = detectSubpackages(root, rootNodePm);
 
-  // Node / TypeScript
-  const pkgResult = readJsonIfExists(join(root, "package.json"));
-  if (pkgResult.exists && isPlainObject(pkgResult.data)) {
-    const pkg = pkgResult.data;
-    stacks.add("node");
-    packageManager = detectNodePackageManager(root, pkg);
-    const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-    if (existsSync(join(root, "tsconfig.json")) || "typescript" in deps) {
-      stacks.add("typescript");
-      languageChecks.add("tsc");
-    }
-    if ("eslint" in deps || existsSync(join(root, "eslint.config.js")) || existsSync(join(root, "eslint.config.mjs")) || existsSync(join(root, ".eslintrc.json"))) {
-      languageChecks.add("eslint");
-    }
-    if ("@biomejs/biome" in deps || existsSync(join(root, "biome.json")) || existsSync(join(root, "biome.jsonc"))) {
-      languageChecks.add("biome");
-    }
-    if ("oxlint" in deps) languageChecks.add("oxlint");
-    if ("prettier" in deps) languageChecks.add("prettier");
-
-    const scripts = pkg.scripts;
-    const testScript = pickScript(scripts, ["test", "test:all", "check"]);
-    const testFastScript = pickScript(scripts, ["test:unit", "test:fast", "test:quick"]);
-    const lintScript = pickScript(scripts, ["lint", "lint:check"]);
-    const typecheckScript = pickScript(scripts, ["typecheck", "type-check", "check-types", "tsc"]);
-    const buildScript = pickScript(scripts, ["build", "compile"]);
-
-    if (testScript && !/no test specified/i.test(scripts[testScript])) {
-      detectedCommands.test = formatRunScript(packageManager, testScript);
-    }
-    if (testFastScript) detectedCommands.testFast = formatRunScript(packageManager, testFastScript);
-    if (lintScript) detectedCommands.lint = formatRunScript(packageManager, lintScript);
-    if (typecheckScript) detectedCommands.typecheck = formatRunScript(packageManager, typecheckScript);
-    if (buildScript) detectedCommands.build = formatRunScript(packageManager, buildScript);
-  } else if (existsSync(join(root, "tools", "build-check.mjs"))) {
-    stacks.add("node");
-    detectedCommands.test = "node tools/build-check.mjs";
-    detectedCommands.build = "node tools/build-check.mjs";
+  const stacks = new Set(rootInfo.stacks);
+  const languageChecks = new Set(rootInfo.languageChecks);
+  for (const pkg of detectedPackages) {
+    for (const s of pkg.stacks) stacks.add(s);
+    for (const c of pkg.languageChecks) languageChecks.add(c);
   }
-
-  // Python
-  if (existsSync(join(root, "pyproject.toml")) || existsSync(join(root, "requirements.txt"))) {
-    stacks.add("python");
-    const pyproject = existsSync(join(root, "pyproject.toml"))
-      ? readFileSync(join(root, "pyproject.toml"), "utf8")
-      : "";
-    if (!packageManager) {
-      if (existsSync(join(root, "uv.lock"))) packageManager = "uv";
-      else if (existsSync(join(root, "poetry.lock"))) packageManager = "poetry";
-      else packageManager = "pip";
-    }
-    const runner = packageManager === "uv" ? "uv run " : packageManager === "poetry" ? "poetry run " : "";
-    if (!detectedCommands.test && (/pytest/i.test(pyproject) || existsSync(join(root, "tests")))) {
-      detectedCommands.test = `${runner}pytest`;
-    }
-    if (/ruff/i.test(pyproject) || existsSync(join(root, "ruff.toml"))) {
-      languageChecks.add("ruff");
-      if (!detectedCommands.lint) detectedCommands.lint = `${runner}ruff check .`;
-    }
-    if (/mypy/i.test(pyproject)) {
-      languageChecks.add("mypy");
-      if (!detectedCommands.typecheck) detectedCommands.typecheck = `${runner}mypy .`;
-    }
-    if (/pyright/i.test(pyproject) || existsSync(join(root, "pyrightconfig.json"))) {
-      languageChecks.add("pyright");
-      if (!detectedCommands.typecheck) detectedCommands.typecheck = `${runner}pyright`;
-    }
-  }
-
-  // Rust
-  if (existsSync(join(root, "Cargo.toml"))) {
-    stacks.add("rust");
-    if (!packageManager) packageManager = "cargo";
-    languageChecks.add("clippy");
-    languageChecks.add("rustfmt");
-    if (!detectedCommands.test) detectedCommands.test = "cargo test";
-    if (!detectedCommands.lint) detectedCommands.lint = "cargo clippy --all-targets";
-    if (!detectedCommands.typecheck) detectedCommands.typecheck = "cargo check --all-targets";
-    if (!detectedCommands.build) detectedCommands.build = "cargo build";
-  }
-
-  // Go
-  if (existsSync(join(root, "go.mod"))) {
-    stacks.add("go");
-    if (!packageManager) packageManager = "go";
-    languageChecks.add("go-vet");
-    languageChecks.add("gofmt");
-    if (!detectedCommands.test) detectedCommands.test = "go test ./...";
-    if (!detectedCommands.lint) detectedCommands.lint = "go vet ./...";
-    if (!detectedCommands.build) detectedCommands.build = "go build ./...";
-  }
-
-  // Makefile fallbacks
-  const makeTargets = detectMakefileTargets(root);
-  if (!detectedCommands.test && makeTargets.has("test")) detectedCommands.test = "make test";
-  if (!detectedCommands.lint && makeTargets.has("lint")) detectedCommands.lint = "make lint";
-  if (!detectedCommands.typecheck && makeTargets.has("typecheck")) detectedCommands.typecheck = "make typecheck";
-  if (!detectedCommands.build && makeTargets.has("build")) detectedCommands.build = "make build";
 
   const toolkitPath = join(root, TOOLKIT_REL);
   const localPath = join(root, LOCAL_OVERRIDE_REL);
@@ -295,12 +603,20 @@ export function detectRepo(repoRoot, { home = homedir(), env = process.env } = {
     missingRequired.push("tracker.team");
   }
 
+  const git = detectGitInfo(root);
+  const harnesses = detectInstalledHarnesses({ home, env });
+
   return {
     repoRoot: root,
+    isMonorepo: detectedPackages.length > 0,
     stacks: [...stacks].sort(),
-    packageManager,
-    detectedCommands,
+    packageManager: rootInfo.packageManager,
+    detectedCommands: rootInfo.commands,
+    detectedPackages,
     detectedLanguageChecks: [...languageChecks].sort(),
+    git,
+    installedHarnesses: harnesses.installed,
+    pstackSheets: harnesses.pstackSheets,
     gitHooks: detectGitHooks(root),
     toolkitPath,
     existingToolkit: existingToolkit.data,
@@ -329,6 +645,52 @@ export function deepMerge(base, patch) {
     }
   }
   return out;
+}
+
+function validateModelTarget(target, path, errors, { requireHarness = false } = {}) {
+  if (!isPlainObject(target)) {
+    errors.push(`${path} must be an object`);
+    return;
+  }
+  if (requireHarness) {
+    if (!VALID_HARNESSES.has(target.harness)) {
+      errors.push(`${path}.harness must be one of ${[...VALID_HARNESSES].join(", ")}`);
+    }
+  } else if (target.harness !== undefined && target.harness !== "" && !VALID_HARNESSES.has(target.harness)) {
+    errors.push(`${path}.harness must be empty or one of ${[...VALID_HARNESSES].join(", ")}`);
+  }
+  if (target.model !== undefined && typeof target.model !== "string") {
+    errors.push(`${path}.model must be a string`);
+  }
+  if (target.effort !== undefined && target.effort !== "" && !VALID_EFFORTS.has(target.effort)) {
+    errors.push(`${path}.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
+  }
+  if (target.role !== undefined && typeof target.role !== "string") {
+    errors.push(`${path}.role must be a string`);
+  }
+}
+
+function validateReviewerList(list, path, errors) {
+  if (!Array.isArray(list)) {
+    errors.push(`${path} must be an array`);
+    return;
+  }
+  list.forEach((entry, idx) => {
+    validateModelTarget(entry, `${path}[${idx}]`, errors, { requireHarness: true });
+  });
+}
+
+function validateCiOnlyList(list, path, errors) {
+  if (!Array.isArray(list)) {
+    errors.push(`${path} must be an array of command names`);
+    return;
+  }
+  const validSet = new Set(COMMAND_KEYS);
+  for (const item of list) {
+    if (typeof item !== "string" || !validSet.has(item)) {
+      errors.push(`${path} entries must be one of ${COMMAND_KEYS.join(", ")} (got ${JSON.stringify(item)})`);
+    }
+  }
 }
 
 export function validateToolkitConfig(config) {
@@ -363,6 +725,9 @@ export function validateToolkitConfig(config) {
   if (!isPlainObject(config.queue)) {
     errors.push("queue must be an object");
   } else {
+    if (config.queue.baseBranch !== undefined && typeof config.queue.baseBranch !== "string") {
+      errors.push("queue.baseBranch must be a string");
+    }
     if (!Number.isInteger(config.queue.maxConcurrentSpecs) || config.queue.maxConcurrentSpecs < 1) {
       errors.push("queue.maxConcurrentSpecs must be an integer >= 1");
     }
@@ -372,17 +737,82 @@ export function validateToolkitConfig(config) {
     if (!VALID_MERGE_LEVELS.has(config.queue.defaultMergeLevel)) {
       errors.push(`queue.defaultMergeLevel must be one of ${[...VALID_MERGE_LEVELS].join(", ")}`);
     }
-    if (!VALID_HARNESSES.has(config.queue.harness)) {
-      errors.push(`queue.harness must be one of ${[...VALID_HARNESSES].join(", ")}`);
+    if (config.queue.harness !== "" && !VALID_HARNESSES.has(config.queue.harness)) {
+      errors.push(`queue.harness must be empty or one of ${[...VALID_HARNESSES].join(", ")}`);
+    }
+    if (config.queue.model !== undefined && typeof config.queue.model !== "string") {
+      errors.push("queue.model must be a string");
+    }
+    if (config.queue.effort !== undefined && config.queue.effort !== "" && !VALID_EFFORTS.has(config.queue.effort)) {
+      errors.push(`queue.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
+    }
+    if (config.queue.review !== undefined) {
+      if (!isPlainObject(config.queue.review)) {
+        errors.push("queue.review must be an object");
+      } else {
+        if (config.queue.review.mode !== undefined && !VALID_REVIEW_MODES.has(config.queue.review.mode)) {
+          errors.push(`queue.review.mode must be one of ${[...VALID_REVIEW_MODES].join(", ")}`);
+        }
+        if (config.queue.review.reviewers !== undefined) {
+          validateReviewerList(config.queue.review.reviewers, "queue.review.reviewers", errors);
+        }
+      }
     }
   }
 
   if (!isPlainObject(config.commands)) {
     errors.push("commands must be an object");
   } else {
-    for (const field of ["test", "testFast", "lint", "typecheck", "build"]) {
+    for (const field of COMMAND_KEYS) {
       if (typeof config.commands[field] !== "string") {
         errors.push(`commands.${field} must be a string`);
+      }
+    }
+    if (config.commands.ciOnly !== undefined) {
+      validateCiOnlyList(config.commands.ciOnly, "commands.ciOnly", errors);
+    }
+  }
+
+  if (config.packages !== undefined) {
+    if (!isPlainObject(config.packages)) {
+      errors.push("packages must be an object");
+    } else {
+      for (const [pkgName, pkgCfg] of Object.entries(config.packages)) {
+        const prefix = `packages.${pkgName}`;
+        if (!isPlainObject(pkgCfg)) {
+          errors.push(`${prefix} must be an object`);
+          continue;
+        }
+        if (typeof pkgCfg.path !== "string" || !pkgCfg.path.trim()) {
+          errors.push(`${prefix}.path must be a non-empty string`);
+        }
+        if (pkgCfg.skip !== undefined && typeof pkgCfg.skip !== "string") {
+          errors.push(`${prefix}.skip must be a string`);
+        }
+        if (pkgCfg.commands !== undefined) {
+          if (!isPlainObject(pkgCfg.commands)) {
+            errors.push(`${prefix}.commands must be an object`);
+          } else {
+            for (const [cmdKey, cmdVal] of Object.entries(pkgCfg.commands)) {
+              if (!COMMAND_KEYS.includes(cmdKey)) {
+                errors.push(`${prefix}.commands.${cmdKey} is not a recognized command key (${COMMAND_KEYS.join(", ")})`);
+              } else if (typeof cmdVal !== "string") {
+                errors.push(`${prefix}.commands.${cmdKey} must be a string`);
+              }
+            }
+          }
+        }
+        if (pkgCfg.ciOnly !== undefined) {
+          validateCiOnlyList(pkgCfg.ciOnly, `${prefix}.ciOnly`, errors);
+        }
+        if (pkgCfg.languageChecks !== undefined) {
+          if (
+            !Array.isArray(pkgCfg.languageChecks) ||
+            !pkgCfg.languageChecks.every((item) => typeof item === "string" && item.trim().length > 0)
+          ) {
+            errors.push(`${prefix}.languageChecks must be an array of non-empty strings`);
+          }
+        }
       }
     }
   }
@@ -394,6 +824,72 @@ export function validateToolkitConfig(config) {
     !config.checks.languageChecks.every((item) => typeof item === "string" && item.trim().length > 0)
   ) {
     errors.push("checks.languageChecks must be an array of non-empty strings");
+  }
+
+  return errors;
+}
+
+export function validateGlobalConfig(config) {
+  const errors = [];
+  if (!isPlainObject(config)) return ["global config must be a JSON object"];
+
+  if (config.language !== undefined && (typeof config.language !== "string" || !config.language.trim())) {
+    errors.push("language must be a non-empty string");
+  }
+  if (
+    config.defaultHarness !== undefined &&
+    config.defaultHarness !== "" &&
+    !VALID_HARNESSES.has(config.defaultHarness)
+  ) {
+    errors.push(`defaultHarness must be empty or one of ${[...VALID_HARNESSES].join(", ")}`);
+  }
+  if (config.defaultModel !== undefined && typeof config.defaultModel !== "string") {
+    errors.push("defaultModel must be a string");
+  }
+  if (
+    config.defaultEffort !== undefined &&
+    config.defaultEffort !== "" &&
+    !VALID_EFFORTS.has(config.defaultEffort)
+  ) {
+    errors.push(`defaultEffort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
+  }
+  if (config.roles !== undefined) {
+    if (!isPlainObject(config.roles)) {
+      errors.push("roles must be an object");
+    } else {
+      for (const [roleName, target] of Object.entries(config.roles)) {
+        validateModelTarget(target, `roles.${roleName}`, errors, { requireHarness: false });
+      }
+    }
+  }
+  if (config.reviews !== undefined) {
+    if (!isPlainObject(config.reviews)) {
+      errors.push("reviews must be an object");
+    } else {
+      if (config.reviews.mode !== undefined && !VALID_REVIEW_MODES.has(config.reviews.mode)) {
+        errors.push(`reviews.mode must be one of ${[...VALID_REVIEW_MODES].join(", ")}`);
+      }
+      for (const panel of ["default", "interrogate", "thermos", "arena"]) {
+        if (config.reviews[panel] !== undefined) {
+          validateReviewerList(config.reviews[panel], `reviews.${panel}`, errors);
+        }
+      }
+      if (config.reviews.queueGate !== undefined) {
+        if (!isPlainObject(config.reviews.queueGate)) {
+          errors.push("reviews.queueGate must be an object");
+        } else {
+          if (config.reviews.queueGate.enabled !== undefined && typeof config.reviews.queueGate.enabled !== "boolean") {
+            errors.push("reviews.queueGate.enabled must be a boolean");
+          }
+          if (config.reviews.queueGate.reviewers !== undefined) {
+            validateReviewerList(config.reviews.queueGate.reviewers, "reviews.queueGate.reviewers", errors);
+          }
+        }
+      }
+    }
+  }
+  if (config.modelOverrides !== undefined && !isPlainObject(config.modelOverrides)) {
+    errors.push("modelOverrides must be an object");
   }
 
   return errors;
@@ -412,10 +908,23 @@ function writeFileAtomic(filePath, content) {
   }
 }
 
+function ensureLocalGitignore(root, { dryRun = false } = {}) {
+  const gitignorePath = join(root, ".gitignore");
+  if (isLocalOverrideIgnored(root)) {
+    return { gitignorePath, gitignoreUpdated: false };
+  }
+  if (!dryRun) {
+    const current = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf8") : "";
+    const prefix = current.length === 0 ? "" : current.endsWith("\n") ? current : `${current}\n`;
+    writeFileAtomic(gitignorePath, `${prefix}${LOCAL_OVERRIDE_REL}\n`);
+  }
+  return { gitignorePath, gitignoreUpdated: true };
+}
+
 export function applyToolkit(
   repoRoot,
   patch,
-  { ensureGitignore = true, dryRun = false, home = homedir(), env = process.env } = {},
+  { ensureGitignore = true, dryRun = false } = {},
 ) {
   const root = resolveRepoRoot(repoRoot);
   const toolkitPath = join(root, TOOLKIT_REL);
@@ -424,14 +933,9 @@ export function applyToolkit(
     throw new Error(existing.error);
   }
 
-  const globalConfig = readJsonIfExists(resolveGlobalConfigPath({ home, env }));
-  const baseDefaults = clone(DEFAULT_TOOLKIT);
-  if (globalConfig.data?.defaultHarness && VALID_HARNESSES.has(globalConfig.data.defaultHarness)) {
-    baseDefaults.queue.harness = globalConfig.data.defaultHarness;
-  }
-
   // Merge order: schema defaults <- existing toolkit.json (preserves manual edits) <- explicit patch.
-  const merged = deepMerge(deepMerge(baseDefaults, existing.data || {}), patch || {});
+  // Keep queue.harness empty by default in committed toolkit.json so developers can switch providers freely.
+  const merged = deepMerge(deepMerge(clone(DEFAULT_TOOLKIT), existing.data || {}), patch || {});
   const errors = validateToolkitConfig(merged);
   if (errors.length) {
     throw new Error(`Invalid toolkit config:\n- ${errors.join("\n- ")}`);
@@ -441,21 +945,13 @@ export function applyToolkit(
   const previousText = existing.exists ? readFileSync(toolkitPath, "utf8") : null;
   const changed = previousText !== serialized;
 
-  let gitignoreUpdated = false;
-  const gitignorePath = join(root, ".gitignore");
-  const needsGitignoreEntry = ensureGitignore && !isLocalOverrideIgnored(root);
-
-  if (!dryRun) {
-    if (changed) writeFileAtomic(toolkitPath, serialized);
-    if (needsGitignoreEntry) {
-      const current = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf8") : "";
-      const prefix = current.length === 0 ? "" : current.endsWith("\n") ? current : `${current}\n`;
-      writeFileAtomic(gitignorePath, `${prefix}${LOCAL_OVERRIDE_REL}\n`);
-      gitignoreUpdated = true;
-    }
-  } else if (needsGitignoreEntry) {
-    gitignoreUpdated = true;
+  if (!dryRun && changed) {
+    writeFileAtomic(toolkitPath, serialized);
   }
+
+  const { gitignorePath, gitignoreUpdated } = ensureGitignore
+    ? ensureLocalGitignore(root, { dryRun })
+    : { gitignorePath: join(root, ".gitignore"), gitignoreUpdated: false };
 
   return {
     dryRun,
@@ -464,6 +960,83 @@ export function applyToolkit(
     gitignorePath,
     gitignoreUpdated,
     config: merged,
+  };
+}
+
+export function applyGlobalConfig(patch, { dryRun = false, home = homedir(), env = process.env } = {}) {
+  const globalPath = resolveGlobalConfigPath({ home, env });
+  const existing = readJsonIfExists(globalPath);
+  if (existing.error) {
+    throw new Error(existing.error);
+  }
+
+  const merged = deepMerge(deepMerge(clone(DEFAULT_GLOBAL_CONFIG), existing.data || {}), patch || {});
+  const errors = validateGlobalConfig(merged);
+  if (errors.length) {
+    throw new Error(`Invalid global config:\n- ${errors.join("\n- ")}`);
+  }
+
+  const serialized = `${JSON.stringify(merged, null, 2)}\n`;
+  const previousText = existing.exists ? readFileSync(globalPath, "utf8") : null;
+  const changed = previousText !== serialized;
+
+  if (!dryRun && changed) {
+    writeFileAtomic(globalPath, serialized);
+  }
+
+  return {
+    dryRun,
+    changed,
+    globalConfigPath: globalPath,
+    config: merged,
+  };
+}
+
+export function applyLocalOverrides(
+  repoRoot,
+  patch,
+  { ensureGitignore = true, dryRun = false, home = homedir(), env = process.env } = {},
+) {
+  const root = resolveRepoRoot(repoRoot);
+  const localPath = join(root, LOCAL_OVERRIDE_REL);
+  const existing = readJsonIfExists(localPath);
+  if (existing.error) {
+    throw new Error(existing.error);
+  }
+
+  const mergedLocal = deepMerge(existing.data || {}, patch || {});
+
+  // Validate against effective combined config before writing.
+  const toolkitCfg = readJsonIfExists(join(root, TOOLKIT_REL));
+  if (toolkitCfg.error) throw new Error(toolkitCfg.error);
+  const globalCfg = readJsonIfExists(resolveGlobalConfigPath({ home, env }));
+  if (globalCfg.error) throw new Error(globalCfg.error);
+
+  const preview = deepMerge(deepMerge(clone(DEFAULT_TOOLKIT), toolkitCfg.data || {}), mergedLocal);
+  const errors = validateToolkitConfig(preview);
+  if (errors.length) {
+    throw new Error(`Invalid local overrides:\n- ${errors.join("\n- ")}`);
+  }
+
+  const serialized = `${JSON.stringify(mergedLocal, null, 2)}\n`;
+  const previousText = existing.exists ? readFileSync(localPath, "utf8") : null;
+  const changed = previousText !== serialized;
+
+  if (!dryRun && changed) {
+    writeFileAtomic(localPath, serialized);
+  }
+
+  const { gitignorePath, gitignoreUpdated } = ensureGitignore
+    ? ensureLocalGitignore(root, { dryRun })
+    : { gitignorePath: join(root, ".gitignore"), gitignoreUpdated: false };
+
+  return {
+    dryRun,
+    changed,
+    localOverridesPath: localPath,
+    gitignorePath,
+    gitignoreUpdated,
+    localOverrides: mergedLocal,
   };
 }
 
@@ -481,12 +1054,41 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
     if (res.error) throw new Error(res.error);
   }
 
-  const base = clone(DEFAULT_TOOLKIT);
-  if (globalCfg.data?.defaultHarness && VALID_HARNESSES.has(globalCfg.data.defaultHarness)) {
-    base.queue.harness = globalCfg.data.defaultHarness;
+  const resolvedGlobal = deepMerge(clone(DEFAULT_GLOBAL_CONFIG), globalCfg.data || {});
+  const globalErrors = validateGlobalConfig(resolvedGlobal);
+  if (globalErrors.length) {
+    throw new Error(`Invalid global config:\n- ${globalErrors.join("\n- ")}`);
   }
 
+  const base = clone(DEFAULT_TOOLKIT);
   const merged = deepMerge(deepMerge(base, toolkitCfg.data || {}), localCfg.data || {});
+
+  // Apply machine-local runtime defaults wherever the project/local files left them unset.
+  if (!merged.queue.harness) {
+    merged.queue.harness = resolvedGlobal.defaultHarness || "antigravity";
+  }
+  if (!merged.queue.model && resolvedGlobal.defaultModel) {
+    merged.queue.model = resolvedGlobal.defaultModel;
+  }
+  if (!merged.queue.effort && resolvedGlobal.defaultEffort) {
+    merged.queue.effort = resolvedGlobal.defaultEffort;
+  }
+
+  const projectSetReview =
+    (toolkitCfg.data?.queue?.review && toolkitCfg.data.queue.review.mode && toolkitCfg.data.queue.review.mode !== "none") ||
+    (localCfg.data?.queue?.review && localCfg.data.queue.review.mode !== undefined);
+  if (
+    !projectSetReview &&
+    resolvedGlobal.reviews?.queueGate?.enabled &&
+    Array.isArray(resolvedGlobal.reviews.queueGate.reviewers) &&
+    resolvedGlobal.reviews.queueGate.reviewers.length > 0
+  ) {
+    merged.queue.review = {
+      mode: resolvedGlobal.reviews.mode !== "none" ? resolvedGlobal.reviews.mode : "cross-provider",
+      reviewers: clone(resolvedGlobal.reviews.queueGate.reviewers),
+    };
+  }
+
   const errors = validateToolkitConfig(merged);
   if (errors.length) {
     throw new Error(`Invalid effective toolkit config:\n- ${errors.join("\n- ")}`);
@@ -500,9 +1102,13 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
       local: localCfg.exists ? localPath : null,
     },
     user: {
-      language: globalCfg.data?.language || "en",
-      defaultHarness: globalCfg.data?.defaultHarness || merged.queue.harness,
-      modelOverrides: isPlainObject(globalCfg.data?.modelOverrides) ? globalCfg.data.modelOverrides : {},
+      language: resolvedGlobal.language || "en",
+      defaultHarness: resolvedGlobal.defaultHarness || merged.queue.harness,
+      defaultModel: resolvedGlobal.defaultModel || "",
+      defaultEffort: resolvedGlobal.defaultEffort || "",
+      roles: resolvedGlobal.roles || {},
+      reviews: resolvedGlobal.reviews || clone(DEFAULT_GLOBAL_CONFIG.reviews),
+      modelOverrides: isPlainObject(resolvedGlobal.modelOverrides) ? resolvedGlobal.modelOverrides : {},
     },
     config: merged,
   };
@@ -534,19 +1140,30 @@ function parseArgs(argv) {
   return { command: command || "help", opts };
 }
 
-const USAGE = `Usage: node setup-repo.mjs <detect|apply|effective> [options]
+function readPatchArg(opts) {
+  if (opts.configJson && opts.configFile) {
+    throw new Error("Pass only one of --config-json or --config-file");
+  }
+  if (opts.configJson) return JSON.parse(opts.configJson);
+  if (opts.configFile) return JSON.parse(readFileSync(opts.configFile, "utf8"));
+  return {};
+}
+
+const USAGE = `Usage: node setup-repo.mjs <detect|apply|apply-global|apply-local|effective> [options]
 
 Commands:
-  detect     Inspect stack, package manager, scripts, hooks, and existing rafistack configs
-  apply      Idempotently merge and validate .agents/toolkit.json (and update .gitignore)
-  effective  Resolve merged defaults + global + .agents/toolkit.json + .agents/toolkit.local.json
+  detect        Inspect root + monorepo subpackages, git branches, harnesses, hooks, and configs
+  apply         Idempotently merge and validate .agents/toolkit.json (and update .gitignore)
+  apply-global  Idempotently merge and validate ~/.config/rafistack/config.json
+  apply-local   Idempotently merge and validate .agents/toolkit.local.json (gitignored)
+  effective     Resolve merged defaults + global + .agents/toolkit.json + .agents/toolkit.local.json
 
 Options:
   --repo <path>          Target repository path (defaults to current working directory)
-  --config-json <json>   JSON patch object for apply
-  --config-file <path>   Path to JSON patch file for apply
+  --config-json <json>   JSON patch object for apply / apply-global / apply-local
+  --config-file <path>   Path to JSON patch file for apply / apply-global / apply-local
   --no-gitignore         Skip adding .agents/toolkit.local.json to .gitignore
-  --dry-run              Preview apply changes without writing files
+  --dry-run              Preview changes without writing files
 `;
 
 export function main(argv) {
@@ -564,13 +1181,23 @@ export function main(argv) {
     return 0;
   }
   if (command === "apply") {
-    let patch = {};
-    if (opts.configJson && opts.configFile) {
-      throw new Error("Pass only one of --config-json or --config-file");
-    }
-    if (opts.configJson) patch = JSON.parse(opts.configJson);
-    else if (opts.configFile) patch = JSON.parse(readFileSync(opts.configFile, "utf8"));
+    const patch = readPatchArg(opts);
     const result = applyToolkit(opts.repo, patch, {
+      ensureGitignore: opts.ensureGitignore,
+      dryRun: opts.dryRun,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  if (command === "apply-global") {
+    const patch = readPatchArg(opts);
+    const result = applyGlobalConfig(patch, { dryRun: opts.dryRun });
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  if (command === "apply-local") {
+    const patch = readPatchArg(opts);
+    const result = applyLocalOverrides(opts.repo, patch, {
       ensureGitignore: opts.ensureGitignore,
       dryRun: opts.dryRun,
     });

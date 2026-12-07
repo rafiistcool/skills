@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   resolveEffectiveConfig,
+  VALID_EFFORTS,
   VALID_HARNESSES,
   VALID_MERGE_LEVELS,
 } from "../../setup/scripts/setup-repo.mjs";
@@ -30,8 +31,13 @@ Options:
   --merge-level <A|B|C>  Override configured defaultMergeLevel for this run
   --max-specs <n>        Override configured maxConcurrentSpecs for this run
   --max-tickets <n>      Override configured maxConcurrentTickets for this run
-  --harness <name>       Override configured harness (antigravity|claude|codex)
-  --retry <id>           Requeue a needs_human ticket when resuming
+  --harness <name>         Override configured worker harness (antigravity|claude|codex)
+  --model <name>           Override worker model for this run (e.g. opus, fable, gemini-4-neon)
+  --effort <level>         Override worker effort (low|medium|high|xhigh|max)
+  --base-branch <branch>   Override target integration branch (e.g. v0.17)
+  --review-harness <name>  Override PR review gate harness (antigravity|claude|codex|none)
+  --review-model <name>    Override PR review gate model for this run
+  --retry <id>             Requeue a needs_human ticket when resuming
   --dry-run              Show planned actions without launching workers or merging
   --json                 Emit machine-readable JSON output
   --help                 Show this help
@@ -52,6 +58,11 @@ function parseArgs(argv) {
     maxSpecs: null,
     maxTickets: null,
     harness: null,
+    model: null,
+    effort: null,
+    baseBranch: null,
+    reviewHarness: null,
+    reviewModel: null,
     retryId: null,
     dryRun: false,
     json: false,
@@ -68,6 +79,11 @@ function parseArgs(argv) {
     else if (arg === "--max-specs") opts.maxSpecs = Number(rest[++i]);
     else if (arg === "--max-tickets") opts.maxTickets = Number(rest[++i]);
     else if (arg === "--harness") opts.harness = rest[++i];
+    else if (arg === "--model") opts.model = rest[++i];
+    else if (arg === "--effort") opts.effort = rest[++i];
+    else if (arg === "--base-branch") opts.baseBranch = rest[++i];
+    else if (arg === "--review-harness") opts.reviewHarness = rest[++i];
+    else if (arg === "--review-model") opts.reviewModel = rest[++i];
     else if (arg === "--retry") opts.retryId = rest[++i];
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--json") opts.json = true;
@@ -103,6 +119,42 @@ function applyCliOverrides(config, opts) {
       throw new Error(`Invalid --harness "${opts.harness}" (expected antigravity, claude, or codex)`);
     }
     next.queue.harness = opts.harness;
+  }
+  if (opts.model !== null) {
+    next.queue.model = String(opts.model).trim();
+  }
+  if (opts.effort) {
+    if (!VALID_EFFORTS.has(opts.effort)) {
+      throw new Error(`Invalid --effort "${opts.effort}" (expected low, medium, high, xhigh, or max)`);
+    }
+    next.queue.effort = opts.effort;
+  }
+  if (opts.baseBranch !== null) {
+    next.queue.baseBranch = String(opts.baseBranch).trim();
+  }
+  if (opts.reviewHarness) {
+    if (opts.reviewHarness === "none") {
+      next.queue.review = { mode: "none", reviewers: [] };
+    } else {
+      if (!VALID_HARNESSES.has(opts.reviewHarness)) {
+        throw new Error(`Invalid --review-harness "${opts.reviewHarness}" (expected antigravity, claude, codex, or none)`);
+      }
+      next.queue.review = {
+        mode: opts.reviewHarness === next.queue.harness ? "single" : "cross-provider",
+        reviewers: [
+          {
+            harness: opts.reviewHarness,
+            model: opts.reviewModel ? String(opts.reviewModel).trim() : "",
+            effort: next.queue.effort || "",
+          },
+        ],
+      };
+    }
+  } else if (opts.reviewModel && next.queue.review?.reviewers?.length) {
+    next.queue.review.reviewers = next.queue.review.reviewers.map((r) => ({
+      ...r,
+      model: String(opts.reviewModel).trim(),
+    }));
   }
   return next;
 }

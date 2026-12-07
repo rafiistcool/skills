@@ -43,7 +43,7 @@
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/arena",
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
-      "modified": false
+      "modified": true
     },
     "automate-me": {
       "source": "pstack-claude",
@@ -173,7 +173,7 @@
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/interrogate",
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
-      "modified": false
+      "modified": true
     },
     "ketchup": {
       "source": "pstack-claude",
