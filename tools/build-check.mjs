@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { stagePlugin } from "../installer/lib/bundle.mjs";
@@ -287,6 +287,34 @@ function validateLayout() {
   }
   if (markers.length) {
     throw new Error(`unresolved merge conflict markers:\n${markers.join("\n")}`);
+  }
+  const agentsDir = join(pluginRoot, "agents");
+  const pluginAgents = existsSync(agentsDir)
+    ? readdirSync(agentsDir)
+        .filter((f) => f.endsWith(".md"))
+        .map((f) => basename(f, ".md"))
+    : [];
+  if (pluginAgents.length) {
+    const nonTargetRefs = /\/poteto-mode\/references\/(copilot|dsh|grok|kimi|minimax|muse|omp|opencode|pi|vibe)[^/]*\.md$/;
+    const badDispatches = [];
+    for (const dir of [join(pluginRoot, "skills"), agentsDir]) {
+      for (const file of walk(dir)) {
+        if (!file.endsWith(".md") || nonTargetRefs.test(file)) continue;
+        readFileSync(file, "utf8")
+          .split("\n")
+          .forEach((line, i) => {
+            for (const [, raw] of line.matchAll(/subagent_type[\s"'`*]*[:=][\s"'`*]*([a-z0-9-]+(?::[a-z0-9-]+)?)/g)) {
+              const bare = raw.includes(":") ? raw.split(":")[1] : raw;
+              if (pluginAgents.includes(bare) && raw !== `${PLUGIN_NAME}:${bare}`) {
+                badDispatches.push(`${repoRelative(repo, file)}:${i + 1}: subagent_type "${raw}" (expected "${PLUGIN_NAME}:${bare}")`);
+              }
+            }
+          });
+      }
+    }
+    if (badDispatches.length) {
+      throw new Error(`plugin agent dispatches must use the "${PLUGIN_NAME}:" namespace:\n${badDispatches.join("\n")}`);
+    }
   }
 }
 

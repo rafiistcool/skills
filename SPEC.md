@@ -213,15 +213,15 @@ Die folgenden Punkte werden bewusst **vor bzw. während Schritt 3 und 4** durch 
 
 ### Phase 1: Basis-Repo & Probelauf (Schritte 1–4)
 
-* [ ] Commit 1 und Commit 2 enthalten unveränderte Upstream-Dateien; alle MIT-Lizenzen und Copyright-Hinweise sind vollständig vorhanden.
-* [ ] `sources.json` listet jeden übernommenen Skill mit Quelle, exaktem Commit-Hash und `modified`-Status.
-* [ ] Die Build-Skripte erzeugen fehlerfreie Plugin-Artefakte unter dem Namen `rafistack` ohne Pfad- oder Namenskollisionen.
-* [ ] Mindestens eine echte Aufgabe wurde in Antigravity unter T3 Code mit `poteto-mode` erfolgreich abgeschlossen; das Worktree-Verhalten ist dokumentiert.
+* [x] Commit 1 und Commit 2 enthalten unveränderte Upstream-Dateien; alle MIT-Lizenzen und Copyright-Hinweise sind vollständig vorhanden.
+* [x] `sources.json` listet jeden übernommenen Skill mit Quelle, exaktem Commit-Hash und `modified`-Status.
+* [x] Die Build-Skripte erzeugen fehlerfreie Plugin-Artefakte unter dem Namen `rafistack` ohne Pfad- oder Namenskollisionen.
+* [x] Mindestens eine echte Aufgabe wurde in Antigravity unter T3 Code mit `poteto-mode` erfolgreich abgeschlossen; das Worktree-Verhalten ist dokumentiert.
 
 ### Phase 2: Eigene Skills & Autonomie (Schritte 5–6)
 
-* [ ] `grill-me` → `to-spec` → `to-tickets` läuft durchgängig in einer Session und referenziert ausschließlich `rafistack` (`/setup`), keine alten Matt-Setup-Befehle.
-* [ ] `/setup` erzeugt eine valide `.agents/toolkit.json`, respektiert lokale Overrides (`.agents/toolkit.local.json`, `~/.config/rafistack/config.json`) und ist idempotent.
-* [ ] `tools/queue` + `/queue` respektieren strikt 1 Spec gleichzeitig, max. 5 parallele Tickets, 1 Issue = 1 PR, führen Worker isoliert auf Stufe A aus, mergen seriell nach Stufe B und setzen bei Fehlschlag zuverlässig `needs-human`.
-* [ ] `/debrief` trennt Vorschläge sauber nach Repo-Checks, Hooks und Skill-Änderungen und erzeugt ausschließlich evidenzbasierte Empfehlungen.
-* [ ] Alle Skill-Texte und Repo-Dokumentationen sind durchgängig auf Englisch verfasst; das Plugin lässt sich für Antigravity, Claude Code und Codex getrennt installieren.
+* [x] `grill-me` → `to-spec` → `to-tickets` läuft durchgängig in einer Session und referenziert ausschließlich `rafistack` (`/setup`), keine alten Matt-Setup-Befehle.
+* [x] `/setup` erzeugt eine valide `.agents/toolkit.json`, respektiert lokale Overrides (`.agents/toolkit.local.json`, `~/.config/rafistack/config.json`) und ist idempotent.
+* [x] `tools/queue` + `/queue` respektieren strikt 1 Spec gleichzeitig, max. 5 parallele Tickets, 1 Issue = 1 PR, führen Worker isoliert auf Stufe A aus, mergen seriell nach Stufe B und setzen bei Fehlschlag zuverlässig `needs-human`.
+* [x] `/debrief` trennt Vorschläge sauber nach Repo-Checks, Hooks und Skill-Änderungen und erzeugt ausschließlich evidenzbasierte Empfehlungen.
+* [x] Alle Skill-Texte und Repo-Dokumentationen sind durchgängig auf Englisch verfasst; das Plugin lässt sich für Antigravity, Claude Code und Codex getrennt installieren.

@@ -209,7 +209,7 @@
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/no-comments",
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
-      "modified": false
+      "modified": true
     },
     "no-prose": {
       "source": "cursor/plugins",
@@ -387,7 +387,7 @@
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/reflect",
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
-      "modified": false
+      "modified": true
     },
     "reframe": {
       "source": "pstack-claude",
@@ -469,7 +469,7 @@
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/thermos",
       "commit": "0f3d74b27ca6610861e7159a5aed5aa6bcbe5731",
-      "modified": false
+      "modified": true
     },
     "to-spec": {
       "source": "mattpocock/skills",
