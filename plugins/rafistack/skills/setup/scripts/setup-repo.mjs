@@ -155,6 +155,156 @@ function readJsonIfExists(filePath) {
   }
 }
 
+const PSTACK_MODELS_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "models.json");
+
+const DEFAULT_PSTACK_MODELS = Object.freeze({
+  tiers: Object.freeze({
+    default: "opus",
+    strongest: "fable",
+    worker: "sonnet",
+    panel: Object.freeze(["opus", "fable", "sonnet", "haiku"]),
+  }),
+  efforts: Object.freeze(["low", "medium", "high", "xhigh", "max"]),
+  defaultEffort: "session",
+  roles: Object.freeze([
+    Object.freeze({ role: "feature, refactoring", models: "worker" }),
+    Object.freeze({ role: "bug-fix", models: "default" }),
+    Object.freeze({ role: "perf-issue", models: "default" }),
+    Object.freeze({ role: "hillclimb", models: "default" }),
+    Object.freeze({ role: "judgment and prose", models: "default" }),
+    Object.freeze({ role: "strongest judgment", models: "strongest" }),
+    Object.freeze({ role: "arena runners", models: "panel" }),
+    Object.freeze({ role: "arena cross-judge pool", models: "panel" }),
+    Object.freeze({ role: "swarm workers", models: "default" }),
+    Object.freeze({ role: "interrogate reviewers", models: "panel" }),
+    Object.freeze({ role: "thermos reviewers", models: "default" }),
+    Object.freeze({ role: "no-comments reviewer", models: "default" }),
+  ]),
+  codex: Object.freeze({
+    default: "gpt-6.2-sol",
+    strongest: "gpt-6.2-astra",
+    worker: "gpt-6.2-sol",
+    panel: Object.freeze(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]),
+  }),
+});
+
+const ANTIGRAVITY_DEFAULTS = Object.freeze({
+  defaultTier: "inherit",
+  tiers: Object.freeze(["inherit", "pro", "flash", "flash_lite"]),
+  recommendedCrossProviderModel: "gemini-4-neon",
+});
+
+const CROSS_PROVIDER_WHY =
+  "Independent model families give /interrogate, /arena cross-judging, and reviews.queueGate real signal instead of one model grading itself.";
+
+function resolveTierSet(rawTiers, fallbackTiers) {
+  const source = isPlainObject(rawTiers) ? rawTiers : {};
+  const pickString = (tierName) =>
+    typeof source[tierName] === "string" && source[tierName].trim() ? source[tierName].trim() : fallbackTiers[tierName];
+  const pickPanel = () =>
+    Array.isArray(source.panel) &&
+    source.panel.length > 0 &&
+    source.panel.every((item) => typeof item === "string" && item.trim())
+      ? source.panel.map((item) => item.trim())
+      : [...fallbackTiers.panel];
+  return {
+    default: pickString("default"),
+    strongest: pickString("strongest"),
+    worker: pickString("worker"),
+    panel: pickPanel(),
+  };
+}
+
+function resolveRoleModel(tierRef, tiers) {
+  if (Array.isArray(tierRef)) {
+    const cleaned = tierRef.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim());
+    if (cleaned.length > 0) return cleaned;
+  }
+  if (typeof tierRef === "string") {
+    const trimmed = tierRef.trim();
+    if (Object.hasOwn(tiers, trimmed)) {
+      const value = tiers[trimmed];
+      return Array.isArray(value) ? [...value] : value;
+    }
+    if (trimmed) return trimmed;
+  }
+  return tiers.default;
+}
+
+export function loadPstackDefaults({ installedHarnesses = [], modelsPath = PSTACK_MODELS_PATH } = {}) {
+  const loaded = readJsonIfExists(modelsPath);
+  const rawModels = loaded.exists && !loaded.error && isPlainObject(loaded.data) ? loaded.data : DEFAULT_PSTACK_MODELS;
+
+  const claudeTiers = resolveTierSet(rawModels.tiers, DEFAULT_PSTACK_MODELS.tiers);
+  const codexTiers = resolveTierSet(rawModels.codex, DEFAULT_PSTACK_MODELS.codex);
+
+  const rawRoles = Array.isArray(rawModels.roles) ? rawModels.roles : DEFAULT_PSTACK_MODELS.roles;
+  const roleRefs = new Map();
+  for (const fallbackEntry of DEFAULT_PSTACK_MODELS.roles) {
+    roleRefs.set(fallbackEntry.role, fallbackEntry.models);
+  }
+  for (const roleEntry of rawRoles) {
+    if (isPlainObject(roleEntry) && typeof roleEntry.role === "string" && roleEntry.role.trim()) {
+      roleRefs.set(roleEntry.role.trim(), roleEntry.models);
+    }
+  }
+
+  const claudeRoles = {};
+  for (const roleName of PSTACK_ROLES) {
+    claudeRoles[roleName] = resolveRoleModel(roleRefs.get(roleName), claudeTiers);
+  }
+
+  const defaultEffort =
+    typeof rawModels.defaultEffort === "string" && rawModels.defaultEffort.trim()
+      ? rawModels.defaultEffort.trim()
+      : DEFAULT_PSTACK_MODELS.defaultEffort;
+  const efforts =
+    Array.isArray(rawModels.efforts) &&
+    rawModels.efforts.length > 0 &&
+    rawModels.efforts.every((item) => typeof item === "string" && item.trim())
+      ? rawModels.efforts.map((item) => item.trim())
+      : [...DEFAULT_PSTACK_MODELS.efforts];
+
+  const antigravity = {
+    defaultTier: ANTIGRAVITY_DEFAULTS.defaultTier,
+    tiers: [...ANTIGRAVITY_DEFAULTS.tiers],
+    recommendedCrossProviderModel: ANTIGRAVITY_DEFAULTS.recommendedCrossProviderModel,
+  };
+
+  const installedSet = new Set(Array.isArray(installedHarnesses) ? installedHarnesses : []);
+
+  return {
+    defaultEffort,
+    efforts,
+    claude: {
+      tiers: claudeTiers,
+      roles: claudeRoles,
+    },
+    codex: codexTiers,
+    antigravity,
+    recommendedCrossProvider: {
+      why: CROSS_PROVIDER_WHY,
+      providers: [
+        {
+          harness: "claude",
+          installed: installedSet.has("claude"),
+          summary: `worker ${claudeTiers.worker}, flagship ${claudeTiers.default}, strongest ${claudeTiers.strongest}; panel ${claudeTiers.panel.join(", ")}`,
+        },
+        {
+          harness: "antigravity",
+          installed: installedSet.has("antigravity"),
+          summary: `cross-provider reviewer and candidate ${antigravity.recommendedCrossProviderModel}; native subagent tier ${antigravity.defaultTier}`,
+        },
+        {
+          harness: "codex",
+          installed: installedSet.has("codex"),
+          summary: `cross-provider reviewer and candidate ${codexTiers.default} / ${codexTiers.strongest}; panel ${codexTiers.panel.join(", ")}`,
+        },
+      ],
+    },
+  };
+}
+
 export function resolveGlobalConfigPath({ home = homedir(), env = process.env } = {}) {
   const base = env.XDG_CONFIG_HOME || join(home, ".config");
   return join(base, "rafistack", "config.json");
@@ -629,6 +779,7 @@ export function detectRepo(repoRoot, { home = homedir(), env = process.env } = {
     git,
     installedHarnesses: harnesses.installed,
     pstackSheets: harnesses.pstackSheets,
+    pstackDefaults: loadPstackDefaults({ installedHarnesses: harnesses.installed }),
     gitHooks: detectGitHooks(root),
     toolkitPath,
     existingToolkit: existingToolkit.data,

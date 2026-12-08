@@ -23,6 +23,7 @@ Inspect the JSON output:
 - `isMonorepo`, `stacks`, `packageManager`, `detectedCommands`, `detectedPackages` (each subfolder with its own `path`, `stacks`, `commands`, and `languageChecks`), and `detectedLanguageChecks`
 - `git` (`currentBranch`, `defaultBranch`, `remoteBranches`)
 - `installedHarnesses` (`antigravity`, `claude`, `codex`) and `pstackSheets`
+- `pstackDefaults` (canonical `pstack` role tiers from `models.json` and cross-provider review recommendations annotated with each provider's `installed` status)
 - `gitHooks` already configured in the repo
 - `existingToolkit` (`.agents/toolkit.json`), `localOverrides` (`.agents/toolkit.local.json`), `gitignoreHasLocal`, and `globalConfig` (`~/.config/rafistack/config.json`)
 
@@ -52,23 +53,26 @@ Present a compact summary of what `detect` found, then walk through both **proje
 
 ### B. Provider, model, and review setup (machine-local or repo-local)
 
-Ask the user for their full model and review setup (pre-filling from `globalConfig` if it already exists, and asking whether to save globally to `~/.config/rafistack/config.json`, locally for this repo in `.agents/toolkit.local.json`, or both):
+Ask the user for their full model and review setup. Pre-fill from `globalConfig` when it exists, and ask whether to save globally to `~/.config/rafistack/config.json`, locally for this repo in `.agents/toolkit.local.json`, or both.
+
+- **Show `pstack` defaults first (`pstackDefaults`), regardless of installed CLIs.** Present the per-role tier split from `models.json` (worker, flagship, and strongest judgment) and the recommended cross-provider setup across `claude`, `antigravity`, and `codex`. Mark each provider `[installed]` or `[not installed]`, and include `pstackDefaults.recommendedCrossProvider.why` so users with only one CLI see why installing a second provider may be worthwhile for reviews and `/arena` cross-judging.
+- **Save only available providers and models.** Never write an uninstalled provider or an unavailable model slug into `~/.config/rafistack/config.json` or `pstack-models.md`. When a recommended provider is not installed, offer the strongest fallback on the installed providers right now (for example, Claude-only `pstack` defaults with `sonnet` for `feature`, `opus` for `bugFix` and standard reviews, `fable` for `judgment`, and the multi-tier panel `opus, fable, sonnet, haiku`). Note that the user can rerun `/setup` after installing another CLI.
 
 1. **Output language:** `en`, `de`, or another locale.
 2. **Default worker provider, model, and effort:**
    - Which installed harness (`installedHarnesses`) should run by default (`claude`, `antigravity`, or `codex`)?
    - Default model and reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, or runtime default), reminding the user that they can still override any queue run via `--harness`, `--model`, and `--effort` or switch freely per T3 Code thread.
-3. **Per-role model assignments (`roles`):** ask which provider/model/effort they want for each work class (or keep defaults):
-   - `feature` (standard feature & refactoring work)
-   - `bugFix` (debugging & root-cause fixes)
-   - `judgment` (architecture, specs, high-stakes judgment)
+3. **Per-role model assignments (`roles`):** start from `pstackDefaults` when `globalConfig.roles` has no saved values yet (mapped onto installed providers only), and ask which provider, model, and effort to use for each work class:
+   - `feature` (standard feature and refactoring work, defaulting to the worker tier such as `sonnet`)
+   - `bugFix` (debugging and root-cause fixes, defaulting to the flagship tier such as `opus`)
+   - `judgment` (architecture, specs, and high-stakes judgment, defaulting to the strongest tier such as `fable`)
    - `quick` (small mechanical edits or fast iterations)
-4. **Review strategy — single model, cross-provider, or multi-model panel (`reviews`):**
-   - Ask whether reviews should run on **one model**, a **cross-provider pair** (e.g. Claude Opus + Antigravity Gemini 4 Neon), or a **multi-model panel** (e.g. Opus + Fable + Neon).
+4. **Review strategy (`reviews`):** start from `pstackDefaults.recommendedCrossProvider` when `globalConfig.reviews` has no saved values yet, falling back to the installed providers when only one CLI is available.
+   - Ask whether reviews should run on **one model**, a **cross-provider pair** (for example, Claude Opus and Antigravity Gemini 4 Neon), or a **multi-model panel** (for example, `opus, fable, sonnet, haiku` on Claude, or a cross-family panel when multiple providers are installed).
    - Confirm the concrete `{ harness, model, effort }` list for each review workflow:
-     - **Queue PR review gate (`reviews.queueGate`):** enabled or disabled before Merge Level B, and which reviewer(s) run on opened PRs (for example, Antigravity reviews Claude PRs or vice versa).
+     - **Queue PR review gate (`reviews.queueGate`):** enabled or disabled before Merge Level B, and which reviewers run on opened PRs (for example, Antigravity reviews Claude PRs or vice versa).
      - **Adversarial review (`/interrogate`):** single reviewer or multi-model panel.
-     - **Double branch audit (`/thermos`):** bug/security + code-quality reviewer models (same provider or cross-provider).
+     - **Double branch audit (`/thermos`):** bug and security plus code-quality reviewer models (same provider or cross-provider).
      - **Design bakeoff (`/arena`):** candidate models and cross-family judge.
 5. **Session routing hook (`sessionHook`).** Ask whether to keep the `SessionStart` routing hook `on` (default) or turn it `off`. Explain that `apply-global` writes and wires the native `pstack-models.md` override sheets directly from the choices above, so no separate `/setup-pstack` run is needed. Claude Code writes `~/.claude/pstack-models.md` and appends `@~/.claude/pstack-models.md` to `~/.claude/CLAUDE.md`. Antigravity writes `~/.gemini/config/pstack-models.md`, and Codex writes `~/.codex/pstack-models.md`.
 

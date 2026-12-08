@@ -12,6 +12,7 @@ import {
   applyLocalOverrides,
   applyToolkit,
   detectRepo,
+  loadPstackDefaults,
   renderPstackSheet,
   resolveEffectiveConfig,
   syncPstackSheets,
@@ -631,6 +632,98 @@ test("syncPstackSheets reports blocked status on EACCES and sync-pstack CLI work
       const agySheet = join(agyDir, "pstack-models.md");
       if (existsSync(agySheet)) chmodSync(agySheet, 0o644);
     }
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("loadPstackDefaults resolves models.json roles and cross-provider install flags and detectRepo exposes them", () => {
+  const dir = makeTempDir("rafistack-pstack-defaults-");
+  const fakeHome = makeTempDir("rafistack-pstack-defaults-home-");
+  try {
+    const defaults = loadPstackDefaults({ installedHarnesses: ["claude"] });
+    assert.equal(defaults.defaultEffort, "session");
+    assert.deepEqual(defaults.efforts, ["low", "medium", "high", "xhigh", "max"]);
+    assert.deepEqual(defaults.claude.tiers, {
+      default: "opus",
+      strongest: "fable",
+      worker: "sonnet",
+      panel: ["opus", "fable", "sonnet", "haiku"],
+    });
+    assert.deepEqual(Object.keys(defaults.claude.roles), [...PSTACK_ROLES]);
+    assert.equal(defaults.claude.roles["feature, refactoring"], "sonnet");
+    assert.equal(defaults.claude.roles["bug-fix"], "opus");
+    assert.equal(defaults.claude.roles["strongest judgment"], "fable");
+    assert.deepEqual(defaults.claude.roles["arena runners"], ["opus", "fable", "sonnet", "haiku"]);
+    assert.deepEqual(defaults.claude.roles["interrogate reviewers"], ["opus", "fable", "sonnet", "haiku"]);
+    assert.equal(defaults.codex.default, "gpt-6.2-sol");
+    assert.equal(defaults.codex.strongest, "gpt-6.2-astra");
+    assert.deepEqual(defaults.antigravity, {
+      defaultTier: "inherit",
+      tiers: ["inherit", "pro", "flash", "flash_lite"],
+      recommendedCrossProviderModel: "gemini-4-neon",
+    });
+    assert.equal(typeof defaults.recommendedCrossProvider.why, "string");
+    assert.ok(defaults.recommendedCrossProvider.why.length > 0);
+    assert.deepEqual(
+      defaults.recommendedCrossProvider.providers.map((provider) => [provider.harness, provider.installed]),
+      [
+        ["claude", true],
+        ["antigravity", false],
+        ["codex", false],
+      ],
+    );
+    for (const provider of defaults.recommendedCrossProvider.providers) {
+      assert.equal(typeof provider.summary, "string");
+      assert.ok(provider.summary.length > 0);
+    }
+
+    const customModelsPath = join(fakeHome, "custom-models.json");
+    writeFileSync(
+      customModelsPath,
+      JSON.stringify({
+        tiers: { default: "custom-default", strongest: "custom-strong", worker: "custom-worker", panel: ["a", "b"] },
+        efforts: ["low", "high"],
+        defaultEffort: "high",
+        roles: [{ role: "feature, refactoring", models: "worker" }],
+        codex: { default: "codex-a", strongest: "codex-b", worker: "codex-a", panel: ["codex-b", "codex-a"] },
+      }),
+    );
+    const custom = loadPstackDefaults({ installedHarnesses: ["claude", "codex"], modelsPath: customModelsPath });
+    assert.equal(custom.defaultEffort, "high");
+    assert.deepEqual(custom.efforts, ["low", "high"]);
+    assert.equal(custom.claude.roles["feature, refactoring"], "custom-worker");
+    assert.equal(custom.claude.roles["bug-fix"], "custom-default");
+    assert.equal(custom.claude.roles["strongest judgment"], "custom-strong");
+    assert.deepEqual(custom.claude.roles["arena runners"], ["a", "b"]);
+    assert.equal(custom.codex.strongest, "codex-b");
+    assert.match(custom.recommendedCrossProvider.providers[0].summary, /custom-worker/);
+    assert.match(custom.recommendedCrossProvider.providers[2].summary, /codex-b/);
+
+    const fallback = loadPstackDefaults({
+      installedHarnesses: ["codex"],
+      modelsPath: join(fakeHome, "missing-models.json"),
+    });
+    assert.equal(fallback.claude.roles["feature, refactoring"], "sonnet");
+    assert.equal(fallback.codex.strongest, "gpt-6.2-astra");
+    assert.deepEqual(
+      fallback.recommendedCrossProvider.providers.map((provider) => [provider.harness, provider.installed]),
+      [
+        ["claude", false],
+        ["antigravity", false],
+        ["codex", true],
+      ],
+    );
+
+    initGitRepo(dir);
+    const info = detectRepo(dir, { home: fakeHome, env: {} });
+    assert.ok(info.pstackDefaults);
+    assert.deepEqual(Object.keys(info.pstackDefaults.claude.roles), [...PSTACK_ROLES]);
+    assert.deepEqual(
+      info.pstackDefaults.recommendedCrossProvider.providers.map((provider) => [provider.harness, provider.installed]),
+      ["claude", "antigravity", "codex"].map((harness) => [harness, info.installedHarnesses.includes(harness)]),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });
