@@ -22,10 +22,10 @@ Measured with `node tools/build-check.mjs` and verified inside a live T3 Code An
 
 ## Lifecycle hooks
 
-- **Antigravity:** Reads `hooks.json` at the plugin root (or `.agents/hooks.json` in a workspace). Supports `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, and `Stop`. Only synchronous `type: "command"` handlers exist. Hooks fail open on error; a `PreToolUse` hook blocks a tool call by exiting 0 and printing `{"decision": "deny", "reason": "..."}`. Verified `SessionStart` (`rafistack-routing`) fires in T3 Code once `config/plugins` is linked.
-- **Claude Code:** Reads `hooks/hooks.json` from the plugin and user or project settings. Supports `SessionStart`, `PreToolUse`, `PostToolUse`, and `Stop`.
-- **Codex:** Ships `SessionStart` in `hooks/codex-hooks.json`.
-- **Portability rule for `/setup`:** Project checks that must run across all three runtimes belong in `.agents/toolkit.json` verification commands and Git hooks, not only in runtime-specific `PreToolUse` hooks.
+- **Antigravity:** Reads `hooks.json` at the plugin root (or `.agents/hooks.json` in a workspace). Supports `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, and `Stop`. Only synchronous `type: "command"` handlers exist, with a default `timeout` of `30`s (set `"timeout": 300`–`600` for slow end-of-turn `Stop` checks). Hooks fail open on error; a `PreToolUse` hook blocks a tool call by exiting 0 and printing `{"decision": "deny", "reason": "..."}`, and a `Stop` hook blocks stop with `{"decision": "continue", "reason": "..."}` (check `continuationActive` to avoid loops). Verified `SessionStart` (`rafistack-routing`) fires in T3 Code once `config/plugins` is linked.
+- **Claude Code:** Reads `hooks/hooks.json` from the plugin and user or project settings (`.claude/settings.json`). Supports `SessionStart`, `PreToolUse`, `PostToolUse`, and `Stop` (default timeout `600`s; blocks stop with `{"decision": "block", "reason": "..."}`; check `stop_hook_active`).
+- **Codex:** Ships `SessionStart` in `hooks/codex-hooks.json` and supports project-level `Stop` hooks in `.codex/hooks.json` (blocks stop with `{"decision": "block", "reason": "..."}`; check `stop_hook_active`).
+- **Local-first hooks rule for `/setup` and `/debrief`:** Slow locally runnable checks (clippy, builds, full tests) belong in end-of-turn `Stop` hooks and Git `pre-push` hooks so local hardware catches failures before CI; reserve `ciOnly` strictly for checks that cannot run locally. Keep `.agents/toolkit.json` commands and Git `pre-push` hooks as the portable baseline across all three runtimes.
 
 ## Worktrees under T3 Code, `pstack`, and `tools/queue`
 

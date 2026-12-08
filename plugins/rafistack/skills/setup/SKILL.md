@@ -42,9 +42,10 @@ Present a compact summary of what `detect` found, then walk through both **proje
    - `queue.maxConcurrentSpecs` (default `1`) and `queue.maxConcurrentTickets` (default `5`). Always show these defaults and let the user keep `1 / 5` or customize them.
    - `queue.defaultMergeLevel` (`B` default: auto-merge after green CI + review gate + clean rebase; `A`: ready PR, manual merge; `C`: auto-merge after basic checks without review gate).
 4. **Verification commands (single-repo vs. monorepo):**
-   - **Single-package repo:** confirm `commands` (`lint`, `typecheck`, `testFast`, `test`, `build`), `commands.ciOnly` (keys that require CI-only services and must be skipped locally), and `checks.languageChecks`.
+   - Local workstations are typically faster than CI and free, so keep every locally runnable check — including slower checks like `cargo clippy`, full test suites, builds, or local Docker-backed tests when available — in local verification to catch failures before CI. Reserve `ciOnly` strictly for checks that genuinely cannot run locally (missing secrets, CI-only hardware, or unavailable external services); record per-machine differences in `.agents/toolkit.local.json`.
+   - **Single-package repo:** confirm `commands` (`lint`, `typecheck`, `testFast`, `test`, `build`), `commands.ciOnly` (environment-impossible locally only), and `checks.languageChecks`.
    - **Monorepo (`detectedPackages` non-empty):** configure `packages.<name>` for each subfolder (`path`, `commands`, `languageChecks`). Ask for each subfolder:
-     - Which commands run locally vs. belong in `ciOnly` (e.g. backend integration tests needing Postgres/Redis/MinIO)?
+     - Which commands run locally (including slow clippy/build/test checks) vs. are genuinely impossible locally and belong in `ciOnly` (e.g. backend integration tests needing services unavailable on this machine)?
      - Should any subfolder be marked with `skip: "<reason>"` (e.g. a desktop package needing prebuilt native libraries)?
      - Avoid duplicating `testFast` and `test` inside a single root `&&` command when `packages` can scope checks by changed path.
 5. **Repo-level provider policy:** keep `queue.harness: ""` and `queue.model: ""` in `.agents/toolkit.json` by default so anyone working in the repo can switch freely between Antigravity (e.g. Neon), Claude Code (e.g. Opus/Fable), and Codex. Set them in `.agents/toolkit.json` only if the user explicitly wants a team-wide default.
@@ -96,13 +97,15 @@ Apply each confirmed layer with `setup-repo.mjs`:
 node <setup-skill-dir>/scripts/setup-repo.mjs effective --repo <repo-root>
 ```
 
-2. Run only safe, fast, locally runnable verification commands (skip `ciOnly` commands and `skip` packages) and report the actual exit status.
+2. Run safe, locally runnable verification commands (including slower checks such as clippy, builds, or full tests; skip only `ciOnly` commands and `skip` packages) and report the actual exit status.
 
 ## 5. Propose optional project hooks
 
 Do not install Git hooks or runtime hooks without explicit user approval.
 
-- If `gitHooks` is empty and fast local checks exist, propose a concise pre-push or pre-commit hook (using Git hooks for portability across Antigravity, Claude Code, and Codex, or `.agents/hooks.json` when the user wants Antigravity-native hooks). Keep slow or `ciOnly` checks in CI.
+- Propose local hook gates that catch as many failures locally as possible before CI (keeping only genuine `ciOnly` checks in CI):
+  - **End-of-turn `Stop` hooks** (`.agents/hooks.json` on Antigravity, `.claude/settings.json` on Claude Code, `.codex/hooks.json` on Codex): explicitly include heavier/slower local checks (clippy, typecheck, full tests, builds, scoped to changed files/packages). Set an explicit generous `timeout` (e.g. `300`–`600`s, because Antigravity defaults to `30`s), skip cleanly when no files changed, and guard against retry loops (`continuationActive` on Antigravity; `stop_hook_active` on Claude Code/Codex).
+  - **Git hooks** (portable across all runtimes and human pushes, if `gitHooks` is empty or incomplete): keep `pre-commit` fast (format/quick lint) and let `pre-push` run the full local verification suite — including slower checks — before code reaches CI.
 
 ## Done criteria
 
@@ -112,4 +115,4 @@ Report:
 - Whether `~/.config/rafistack/config.json` and/or `.agents/toolkit.local.json` were created or updated, with the active worker and review model mapping
 - Whether `.gitignore` was updated for `.agents/toolkit.local.json`
 - Result of `effective` and every local verification command actually executed (plus which checks were marked `ciOnly` or `skip`)
-- Optional hook proposal (if any), clearly waiting for approval
+- Optional hook proposals (end-of-turn `Stop` hooks and/or Git `pre-commit` / `pre-push` hooks), clearly waiting for approval
