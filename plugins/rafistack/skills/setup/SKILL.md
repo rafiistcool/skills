@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Configure a target repository and machine-local model/review preferences for rafistack (.agents/toolkit.json, .agents/toolkit.local.json, ~/.config/rafistack/config.json, .gitignore, and optional hooks).
+description: Configure a target repository, machine-local model/review preferences, and native pstack-models.md override sheets for rafistack (.agents/toolkit.json, .agents/toolkit.local.json, ~/.config/rafistack/config.json, .gitignore, and optional hooks).
 disable-model-invocation: true
 ---
 
@@ -70,7 +70,7 @@ Ask the user for their full model and review setup (pre-filling from `globalConf
      - **Adversarial review (`/interrogate`):** single reviewer or multi-model panel.
      - **Double branch audit (`/thermos`):** bug/security + code-quality reviewer models (same provider or cross-provider).
      - **Design bakeoff (`/arena`):** candidate models and cross-family judge.
-5. **Runtime `pstack-models.md` sheets (optional):** if the user also wants native per-role subagent overrides synced for Claude Code (`~/.claude/pstack-models.md`) or Antigravity (`~/.gemini/config/pstack-models.md`), offer to run or mirror `/setup-pstack` right after saving `config.json`.
+5. **Session routing hook (`sessionHook`).** Ask whether to keep the `SessionStart` routing hook `on` (default) or turn it `off`. Explain that `apply-global` writes and wires the native `pstack-models.md` override sheets directly from the choices above, so no separate `/setup-pstack` run is needed. Claude Code writes `~/.claude/pstack-models.md` and appends `@~/.claude/pstack-models.md` to `~/.claude/CLAUDE.md`. Antigravity writes `~/.gemini/config/pstack-models.md`, and Codex writes `~/.codex/pstack-models.md`.
 
 ## 3. Apply configuration files atomically
 
@@ -80,10 +80,15 @@ Apply each confirmed layer with `setup-repo.mjs`:
    ```bash
    node <setup-skill-dir>/scripts/setup-repo.mjs apply --repo <repo-root> --config-json '<project-patch>'
    ```
-2. **Global user preferences (`~/.config/rafistack/config.json`), when confirmed:**
+2. **Global user preferences (`~/.config/rafistack/config.json`) and native `pstack-models.md` sheets, when confirmed:**
    ```bash
    node <setup-skill-dir>/scripts/setup-repo.mjs apply-global --config-json '<global-patch>'
    ```
+   `apply-global` syncs the native `pstack-models.md` override sheets and the Claude Code `@`-include automatically. Pass `--no-sync-pstack` to skip sheet syncing, or `--runtimes <csv>` to limit runtimes. If `config.json` already exists unchanged and only the sheets need syncing, run `sync-pstack`:
+   ```bash
+   node <setup-skill-dir>/scripts/setup-repo.mjs sync-pstack
+   ```
+   When a runtime result returns `status: "blocked"` (for example, Antigravity blocking writes to `~/.gemini/config/pstack-models.md`), print the exact `path` and generated `content` so the user can save the file directly.
 3. **Repo-local overrides (`.agents/toolkit.local.json`), only when the user wants a per-repo override:**
    ```bash
    node <setup-skill-dir>/scripts/setup-repo.mjs apply-local --repo <repo-root> --config-json '<local-patch>'
@@ -113,6 +118,7 @@ Report:
 
 - Path and summary of `.agents/toolkit.json` (including `baseBranch` and `packages` if configured)
 - Whether `~/.config/rafistack/config.json` and/or `.agents/toolkit.local.json` were created or updated, with the active worker and review model mapping
+- Synced `pstack-models.md` sheet paths and statuses, including whether `@~/.claude/pstack-models.md` was added to `~/.claude/CLAUDE.md` and any blocked protected path with its generated content
 - Whether `.gitignore` was updated for `.agents/toolkit.local.json`
 - Result of `effective` and every local verification command actually executed (plus which checks were marked `ciOnly` or `skip`)
 - Optional hook proposals (end-of-turn `Stop` hooks and/or Git `pre-commit` / `pre-push` hooks), clearly waiting for approval

@@ -1,19 +1,26 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
+  PSTACK_ROLES,
   applyGlobalConfig,
   applyLocalOverrides,
   applyToolkit,
   detectRepo,
+  renderPstackSheet,
   resolveEffectiveConfig,
+  syncPstackSheets,
   validateGlobalConfig,
   validateToolkitConfig,
 } from "./setup-repo.mjs";
+
+const SCRIPT_PATH = fileURLToPath(new URL("./setup-repo.mjs", import.meta.url));
+const PLUGIN_ROOT = resolve(dirname(SCRIPT_PATH), "..", "..", "..");
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -309,10 +316,321 @@ test("applyGlobalConfig, applyLocalOverrides, and resolveEffectiveConfig layer m
     assert.equal(eff2.config.queue.harness, "antigravity");
     assert.equal(eff2.config.queue.model, "gemini-4-neon");
 
-    const badGlobal = validateGlobalConfig({ defaultHarness: "nope", defaultEffort: "insane", reviews: { mode: "bad" } });
-    assert.ok(badGlobal.length >= 3);
+    const badGlobal = validateGlobalConfig({
+      defaultHarness: "nope",
+      defaultEffort: "insane",
+      sessionHook: "maybe",
+      reviews: { mode: "bad" },
+    });
+    assert.ok(badGlobal.length >= 4);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("applyGlobalConfig syncs Claude pstack-models.md with canonical roles and idempotently wires CLAUDE.md", () => {
+  const fakeHome = makeTempDir("rafistack-pstack-claude-");
+  try {
+    mkdirSync(join(fakeHome, ".claude"), { recursive: true });
+    writeFileSync(join(fakeHome, ".claude", "CLAUDE.md"), "# Global Claude rules\n");
+
+    const patch = {
+      defaultHarness: "claude",
+      defaultModel: "opus",
+      defaultEffort: "high",
+      roles: {
+        judgment: { harness: "claude", model: "fable", effort: "high" },
+        quick: { harness: "claude", model: "opus", effort: "medium" },
+      },
+      reviews: {
+        mode: "single",
+        default: [{ harness: "claude", model: "opus", effort: "high" }],
+      },
+    };
+
+    const first = applyGlobalConfig(patch, { home: fakeHome, env: {} });
+    assert.equal(first.changed, true);
+    assert.equal(first.pstackSheets.length, 1);
+    assert.equal(first.pstackSheets[0].runtime, "claude");
+    assert.equal(first.pstackSheets[0].status, "written");
+    assert.equal(first.pstackSheets[0].includeUpdated, true);
+    assert.equal(first.pstackSheets[0].includeLine, "@~/.claude/pstack-models.md");
+
+    // Unused runtimes are not created on an empty home directory.
+    assert.equal(existsSync(join(fakeHome, ".gemini")), false);
+    assert.equal(existsSync(join(fakeHome, ".codex")), false);
+
+    const sheetPath = join(fakeHome, ".claude", "pstack-models.md");
+    const sheetText = readFileSync(sheetPath, "utf8");
+    const roleLines = sheetText
+      .split("\n")
+      .filter((line) => PSTACK_ROLES.some((label) => line.startsWith(`${label}: `)));
+    assert.deepEqual(
+      roleLines.map((line) => line.split(":")[0]),
+      [...PSTACK_ROLES],
+    );
+    assert.match(sheetText, /^feature, refactoring: opus$/m);
+    assert.match(sheetText, /^bug-fix: opus$/m);
+    assert.match(sheetText, /^perf-issue: opus$/m);
+    assert.match(sheetText, /^hillclimb: opus$/m);
+    assert.match(sheetText, /^judgment and prose: fable$/m);
+    assert.match(sheetText, /^strongest judgment: fable$/m);
+    assert.match(sheetText, /^arena runners: opus$/m);
+    assert.match(sheetText, /^arena cross-judge pool: opus, fable$/m);
+    assert.match(sheetText, /^swarm workers: opus @medium$/m);
+    assert.match(sheetText, /^interrogate reviewers: opus$/m);
+    assert.match(sheetText, /^thermos reviewers: opus$/m);
+    assert.match(sheetText, /^no-comments reviewer: opus @medium$/m);
+    assert.match(sheetText, /^default effort: high$/m);
+    assert.match(sheetText, /^session hook: on$/m);
+
+    const claudeMd = readFileSync(join(fakeHome, ".claude", "CLAUDE.md"), "utf8");
+    assert.equal(
+      claudeMd.split("\n").filter((line) => line.trim() === "@~/.claude/pstack-models.md").length,
+      1,
+    );
+
+    // Re-running applyGlobalConfig is idempotent for both the sheet and CLAUDE.md.
+    const second = applyGlobalConfig(patch, { home: fakeHome, env: {} });
+    assert.equal(second.changed, false);
+    assert.equal(second.pstackSheets[0].status, "unchanged");
+    assert.equal(second.pstackSheets[0].includeUpdated, false);
+    const claudeMdAfter = readFileSync(join(fakeHome, ".claude", "CLAUDE.md"), "utf8");
+    assert.equal(claudeMdAfter, claudeMd);
+
+    // Custom CLAUDE_CONFIG_DIR wires the resolved absolute sheet path.
+    const customClaudeDir = join(fakeHome, "custom-claude");
+    const customSync = syncPstackSheets(patch, {
+      home: fakeHome,
+      env: { CLAUDE_CONFIG_DIR: customClaudeDir },
+      runtimes: ["claude"],
+    });
+    const expectedCustomLine = `@${resolve(customClaudeDir, "pstack-models.md")}`;
+    assert.equal(customSync[0].includeLine, expectedCustomLine);
+    assert.equal(
+      readFileSync(join(customClaudeDir, "CLAUDE.md"), "utf8").trim(),
+      expectedCustomLine,
+    );
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("cross-provider sync normalizes Claude, validates Antigravity with session-start.sh, syncs Codex, and preserves session hook off", () => {
+  const dir = makeTempDir("rafistack-pstack-repo-");
+  const fakeHome = makeTempDir("rafistack-pstack-multi-");
+  try {
+    initGitRepo(dir);
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      join(fakeHome, ".gemini", "config", "pstack-models.md"),
+      "# existing\nsession hook: off\n",
+    );
+
+    const res = applyGlobalConfig(
+      {
+        defaultHarness: "claude",
+        defaultModel: "claude-opus-4-6",
+        defaultEffort: "high",
+        roles: {
+          feature: { harness: "claude", model: "claude-sonnet-4-6", effort: "high" },
+          bugFix: { harness: "antigravity", model: "pro", effort: "xhigh" },
+          judgment: { harness: "codex", model: "o3", effort: "xhigh" },
+          quick: { harness: "antigravity", model: "flash", effort: "low" },
+        },
+        reviews: {
+          mode: "cross-provider",
+          interrogate: [
+            { harness: "claude", model: "claude-sonnet-4-6", effort: "medium" },
+            { harness: "antigravity", model: "gemini-4-neon", effort: "high" },
+            { harness: "codex", model: "gpt-5.4", effort: "xhigh" },
+          ],
+          thermos: [
+            { harness: "claude", model: "claude-haiku-4-5", effort: "high" },
+            { harness: "antigravity", model: "flash_lite", effort: "low" },
+          ],
+          arena: [
+            { harness: "claude", model: "opus", effort: "high" },
+            { harness: "antigravity", model: "pro", effort: "high" },
+            { harness: "codex", model: "gpt-5.4", effort: "high" },
+          ],
+        },
+      },
+      { home: fakeHome, env: {} },
+    );
+
+    assert.deepEqual(
+      res.pstackSheets.map((item) => item.runtime),
+      ["claude", "antigravity", "codex"],
+    );
+
+    // Claude normalizes full IDs, drops non-Claude entries, and keeps canonical defaults.
+    const claudeText = readFileSync(join(fakeHome, ".claude", "pstack-models.md"), "utf8");
+    assert.match(claudeText, /^feature, refactoring: sonnet$/m);
+    assert.match(claudeText, /^bug-fix: opus$/m);
+    assert.match(claudeText, /^strongest judgment: fable$/m);
+    assert.match(claudeText, /^interrogate reviewers: sonnet @medium$/m);
+    assert.match(claudeText, /^thermos reviewers: haiku$/m);
+    assert.match(claudeText, /^arena runners: opus$/m);
+    assert.doesNotMatch(claudeText, /gemini-4-neon|gpt-5\.4|flash_lite/);
+
+    // Antigravity emits only valid tiers with no default effort or @effort suffixes.
+    const agyText = readFileSync(join(fakeHome, ".gemini", "config", "pstack-models.md"), "utf8");
+    assert.match(agyText, /^feature, refactoring: inherit$/m);
+    assert.match(agyText, /^bug-fix: pro$/m);
+    assert.match(agyText, /^swarm workers: flash$/m);
+    assert.match(agyText, /^thermos reviewers: flash_lite$/m);
+    assert.match(agyText, /^interrogate reviewers: inherit$/m);
+    assert.match(agyText, /^arena runners: pro$/m);
+    assert.doesNotMatch(agyText, /default effort:/);
+    assert.doesNotMatch(agyText, /@[a-z]+/);
+    assert.doesNotMatch(agyText, /gemini-4-neon/);
+    // Existing `session hook: off` in the Antigravity sheet was preserved.
+    assert.match(agyText, /^session hook: off$/m);
+
+    // Codex keeps valid Codex slugs and falls back to inherit-parent for non-Codex roles.
+    const codexText = readFileSync(join(fakeHome, ".codex", "pstack-models.md"), "utf8");
+    assert.match(codexText, /^feature, refactoring: inherit-parent$/m);
+    assert.match(codexText, /^judgment and prose: o3 @xhigh$/m);
+    assert.match(codexText, /^strongest judgment: o3 @xhigh$/m);
+    assert.match(codexText, /^interrogate reviewers: gpt-5\.4 @xhigh$/m);
+    assert.match(codexText, /^arena runners: gpt-5\.4$/m);
+    assert.match(codexText, /^default effort: high$/m);
+    assert.match(codexText, /^session hook: on$/m);
+
+    // With session hook: off preserved, session-start.sh agy returns empty JSON {}.
+    const offHook = spawnSync("sh", ["hooks/session-start.sh", "agy"], {
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, HOME: fakeHome, PSTACK_SESSION_HOOK: "" },
+      encoding: "utf8",
+    });
+    assert.equal(offHook.status, 0, offHook.stderr);
+    assert.deepEqual(JSON.parse(offHook.stdout), {});
+
+    // Explicitly setting sessionHook: "on" flips the Antigravity sheet back to on.
+    const flipped = applyGlobalConfig({ sessionHook: "on" }, { home: fakeHome, env: {} });
+    assert.equal(flipped.config.sessionHook, "on");
+    const agyAfterFlip = readFileSync(join(fakeHome, ".gemini", "config", "pstack-models.md"), "utf8");
+    assert.match(agyAfterFlip, /^session hook: on$/m);
+
+    // Real Antigravity SessionStart hook integration check: valid JSON with synced role lines.
+    const onHook = spawnSync("sh", ["hooks/session-start.sh", "agy"], {
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, HOME: fakeHome, PSTACK_SESSION_HOOK: "" },
+      encoding: "utf8",
+    });
+    assert.equal(onHook.status, 0, onHook.stderr);
+    const parsedHook = JSON.parse(onHook.stdout);
+    const systemMsg = parsedHook.injectSteps?.[0]?.systemMessage?.systemMessage;
+    assert.equal(typeof systemMsg, "string");
+    assert.match(systemMsg, /feature, refactoring: inherit/);
+    assert.match(systemMsg, /bug-fix: pro/);
+    assert.match(systemMsg, /swarm workers: flash/);
+    assert.match(systemMsg, /thermos reviewers: flash_lite/);
+    assert.match(systemMsg, /no-comments reviewer: flash/);
+
+    // resolveEffectiveConfig exposes user.sessionHook.
+    const eff = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
+    assert.equal(eff.user.sessionHook, "on");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("syncPstackSheets reports blocked status on EACCES and sync-pstack CLI works with --runtimes and --no-sync-pstack", () => {
+  const fakeHome = makeTempDir("rafistack-pstack-cli-");
+  const agyDir = join(fakeHome, ".gemini", "config");
+  try {
+    const cleanEnv = {
+      ...process.env,
+      HOME: fakeHome,
+      XDG_CONFIG_HOME: "",
+      CLAUDE_CONFIG_DIR: "",
+      CODEX_HOME: "",
+    };
+
+    // apply-global --no-sync-pstack writes config.json without creating sheets.
+    const noSyncRun = spawnSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        "apply-global",
+        "--no-sync-pstack",
+        "--config-json",
+        JSON.stringify({
+          defaultHarness: "claude",
+          defaultModel: "opus",
+          defaultEffort: "high",
+          sessionHook: "on",
+          roles: {
+            quick: { harness: "codex", model: "gpt-5.4", effort: "medium" },
+          },
+        }),
+      ],
+      { env: cleanEnv, encoding: "utf8" },
+    );
+    assert.equal(noSyncRun.status, 0, noSyncRun.stderr);
+    const noSyncOut = JSON.parse(noSyncRun.stdout);
+    assert.deepEqual(noSyncOut.pstackSheets, []);
+    assert.equal(existsSync(join(fakeHome, ".claude", "pstack-models.md")), false);
+
+    // sync-pstack CLI regenerates requested runtimes from saved config.json.
+    const syncRun = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "sync-pstack", "--runtimes", "claude,codex"],
+      { env: cleanEnv, encoding: "utf8" },
+    );
+    assert.equal(syncRun.status, 0, syncRun.stderr);
+    const syncOut = JSON.parse(syncRun.stdout);
+    assert.deepEqual(
+      syncOut.pstackSheets.map((item) => [item.runtime, item.status]),
+      [
+        ["claude", "written"],
+        ["codex", "written"],
+      ],
+    );
+    assert.match(readFileSync(join(fakeHome, ".claude", "pstack-models.md"), "utf8"), /^feature, refactoring: opus$/m);
+    assert.match(readFileSync(join(fakeHome, ".codex", "pstack-models.md"), "utf8"), /^swarm workers: gpt-5\.4 @medium$/m);
+    assert.equal(existsSync(join(fakeHome, ".gemini", "config", "pstack-models.md")), false);
+
+    // renderPstackSheet rejects unknown runtime names at the boundary.
+    assert.throws(() => renderPstackSheet("bogus", {}), /Unknown runtime/);
+
+    // Protected Antigravity directory or file returns status: "blocked" with content instead of throwing.
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      mkdirSync(agyDir, { recursive: true });
+      chmodSync(agyDir, 0o555);
+      const blockedWrite = syncPstackSheets(
+        { defaultHarness: "antigravity", roles: { quick: { harness: "antigravity", model: "flash" } } },
+        { home: fakeHome, env: {}, runtimes: ["antigravity"] },
+      );
+      assert.equal(blockedWrite.length, 1);
+      assert.equal(blockedWrite[0].runtime, "antigravity");
+      assert.equal(blockedWrite[0].status, "blocked");
+      assert.ok(blockedWrite[0].error);
+      assert.match(blockedWrite[0].content, /^swarm workers: flash$/m);
+
+      chmodSync(agyDir, 0o755);
+      const agySheet = join(agyDir, "pstack-models.md");
+      writeFileSync(agySheet, "session hook: off\n");
+      chmodSync(agySheet, 0o000);
+      const blockedRead = syncPstackSheets(
+        { defaultHarness: "antigravity", roles: { quick: { harness: "antigravity", model: "flash" } } },
+        { home: fakeHome, env: {}, runtimes: ["antigravity"] },
+      );
+      assert.equal(blockedRead[0].status, "blocked");
+      assert.match(blockedRead[0].content, /^swarm workers: flash$/m);
+      chmodSync(agySheet, 0o644);
+      assert.equal(readFileSync(agySheet, "utf8"), "session hook: off\n");
+    }
+  } finally {
+    if (existsSync(agyDir)) {
+      chmodSync(agyDir, 0o755);
+      const agySheet = join(agyDir, "pstack-models.md");
+      if (existsSync(agySheet)) chmodSync(agySheet, 0o644);
+    }
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });

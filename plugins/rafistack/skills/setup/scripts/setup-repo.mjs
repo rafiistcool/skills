@@ -20,7 +20,22 @@ export const VALID_MERGE_LEVELS = new Set(["A", "B", "C"]);
 export const VALID_HARNESSES = new Set(["antigravity", "claude", "codex"]);
 export const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 export const VALID_REVIEW_MODES = new Set(["none", "single", "cross-provider", "panel"]);
+export const VALID_SESSION_HOOKS = new Set(["on", "off"]);
 export const COMMAND_KEYS = Object.freeze(["test", "testFast", "lint", "typecheck", "build"]);
+export const PSTACK_ROLES = Object.freeze([
+  "feature, refactoring",
+  "bug-fix",
+  "perf-issue",
+  "hillclimb",
+  "judgment and prose",
+  "strongest judgment",
+  "arena runners",
+  "arena cross-judge pool",
+  "swarm workers",
+  "interrogate reviewers",
+  "thermos reviewers",
+  "no-comments reviewer",
+]);
 
 const IGNORED_SUBDIRS = new Set([
   ".git",
@@ -104,6 +119,7 @@ export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
   defaultHarness: "antigravity",
   defaultModel: "",
   defaultEffort: "",
+  sessionHook: "on",
   roles: {},
   reviews: {
     mode: "none",
@@ -516,15 +532,11 @@ function detectInstalledHarnesses({ home = homedir(), env = process.env } = {}) 
     const res = spawnSync("which", [bin], { encoding: "utf8" });
     if (res.status === 0 && res.stdout.trim()) installed.push(name);
   }
-  const claudeDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
-  const codexDir = env.CODEX_HOME || join(home, ".codex");
-  const pstackSheets = {
-    claude: existsSync(join(claudeDir, "pstack-models.md")) ? join(claudeDir, "pstack-models.md") : null,
-    antigravity: existsSync(join(home, ".gemini", "config", "pstack-models.md"))
-      ? join(home, ".gemini", "config", "pstack-models.md")
-      : null,
-    codex: existsSync(join(codexDir, "pstack-models.md")) ? join(codexDir, "pstack-models.md") : null,
-  };
+  const pstackSheets = {};
+  for (const runtimeName of PSTACK_RUNTIME_ORDER) {
+    const sheetPath = join(PSTACK_RUNTIMES[runtimeName].resolveConfigDir({ home, env }), "pstack-models.md");
+    pstackSheets[runtimeName] = existsSync(sheetPath) ? sheetPath : null;
+  }
   return { installed, pstackSheets };
 }
 
@@ -853,6 +865,9 @@ export function validateGlobalConfig(config) {
   ) {
     errors.push(`defaultEffort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
   }
+  if (config.sessionHook !== undefined && !VALID_SESSION_HOOKS.has(config.sessionHook)) {
+    errors.push(`sessionHook must be one of ${[...VALID_SESSION_HOOKS].join(", ")}`);
+  }
   if (config.roles !== undefined) {
     if (!isPlainObject(config.roles)) {
       errors.push("roles must be an object");
@@ -906,6 +921,420 @@ function writeFileAtomic(filePath, content) {
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+}
+
+const CLAUDE_REAL_SLUGS = new Set(["opus", "fable", "sonnet", "haiku"]);
+const CLAUDE_VALID_SLUGS = new Set([...CLAUDE_REAL_SLUGS, "inherit-parent", "auto"]);
+const CLAUDE_DEFAULT_CROSS_JUDGE_POOL = Object.freeze(["opus", "fable", "sonnet", "haiku"]);
+
+const AGY_REAL_TIERS = new Set(["pro", "flash", "flash_lite"]);
+const AGY_VALID_MODELS = new Set(["inherit", "inherit-parent", "auto", ...AGY_REAL_TIERS]);
+
+const CODEX_SLUG_RE = /^[a-z0-9][a-z0-9.-]*$/;
+const PSTACK_ALIASES = new Set(["inherit", "inherit-parent", "auto"]);
+const PSTACK_RUNTIME_ORDER = Object.freeze(["claude", "antigravity", "codex"]);
+
+const SINGLE_ROLE_SOURCES = Object.freeze({
+  "feature, refactoring": "feature",
+  "bug-fix": "bugFix",
+  "perf-issue": "bugFix",
+  hillclimb: "bugFix",
+  "judgment and prose": "judgment",
+  "strongest judgment": "judgment",
+  "swarm workers": "quick",
+  "no-comments reviewer": "quick",
+});
+
+const PANEL_ROLE_SOURCES = Object.freeze({
+  "arena runners": "arena",
+  "interrogate reviewers": "interrogate",
+  "thermos reviewers": "thermos",
+});
+
+function normalizeClaudeModel(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (CLAUDE_VALID_SLUGS.has(trimmed)) return trimmed;
+  const match = /^claude-(?:[0-9.]+-)*(opus|fable|sonnet|haiku)(?:-|$)/.exec(trimmed);
+  return match ? match[1] : null;
+}
+
+function normalizeAntigravityModel(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  return AGY_VALID_MODELS.has(trimmed) ? trimmed : null;
+}
+
+function normalizeCodexModel(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "inherit-parent" || trimmed === "auto") return trimmed;
+  return CODEX_SLUG_RE.test(trimmed) ? trimmed : null;
+}
+
+const PSTACK_RUNTIMES = Object.freeze({
+  claude: {
+    resolveConfigDir: ({ home, env }) => env.CLAUDE_CONFIG_DIR || join(home, ".claude"),
+    resolveInclude: ({ home, env, sheetPath }) => {
+      const configDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+      return {
+        filePath: join(configDir, "CLAUDE.md"),
+        line: env.CLAUDE_CONFIG_DIR ? `@${resolve(sheetPath)}` : "@~/.claude/pstack-models.md",
+      };
+    },
+    supportsEffort: true,
+    normalizeModel: normalizeClaudeModel,
+    isCrossJudgeCandidate: (slug) => CLAUDE_REAL_SLUGS.has(slug),
+    useDefaultModelFallback: true,
+    strongestUsesDefaultModel: false,
+    defaultRoleFallback: "opus",
+    roleFallbackOverrides: Object.freeze({
+      "feature, refactoring": "sonnet",
+      "strongest judgment": "fable",
+    }),
+    crossJudgeFallback: CLAUDE_DEFAULT_CROSS_JUDGE_POOL,
+  },
+  antigravity: {
+    resolveConfigDir: ({ home }) => join(home, ".gemini", "config"),
+    resolveInclude: () => null,
+    supportsEffort: false,
+    normalizeModel: normalizeAntigravityModel,
+    isCrossJudgeCandidate: (slug) => AGY_REAL_TIERS.has(slug),
+    useDefaultModelFallback: false,
+    strongestUsesDefaultModel: false,
+    defaultRoleFallback: "inherit",
+    roleFallbackOverrides: Object.freeze({}),
+    crossJudgeFallback: Object.freeze(["inherit"]),
+  },
+  codex: {
+    resolveConfigDir: ({ home, env }) => env.CODEX_HOME || join(home, ".codex"),
+    resolveInclude: () => null,
+    supportsEffort: true,
+    normalizeModel: normalizeCodexModel,
+    isCrossJudgeCandidate: (slug) => !PSTACK_ALIASES.has(slug),
+    useDefaultModelFallback: true,
+    strongestUsesDefaultModel: true,
+    defaultRoleFallback: "inherit-parent",
+    roleFallbackOverrides: Object.freeze({}),
+    crossJudgeFallback: Object.freeze(["inherit-parent"]),
+  },
+});
+
+function entryTargetsRuntime(entry, runtimeName, defaultHarness) {
+  if (!isPlainObject(entry)) return false;
+  const targetHarness = entry.harness || defaultHarness || "";
+  return targetHarness === runtimeName;
+}
+
+function resolveSingleRoleEntry(entry, runtimeName, spec, defaultHarness, fallbackSlug) {
+  if (!entryTargetsRuntime(entry, runtimeName, defaultHarness)) return null;
+  const rawModel = typeof entry.model === "string" ? entry.model.trim() : "";
+  if (!rawModel) {
+    return fallbackSlug ? { slug: fallbackSlug, effort: entry.effort || "" } : null;
+  }
+  const normalized = spec.normalizeModel(rawModel);
+  if (!normalized) return null;
+  return { slug: normalized, effort: entry.effort || "" };
+}
+
+function resolvePanelRoleEntries(list, runtimeName, spec, defaultHarness, defaultRuntimeModel) {
+  if (!Array.isArray(list)) return [];
+  const resolved = [];
+  for (const entry of list) {
+    if (!entryTargetsRuntime(entry, runtimeName, defaultHarness)) continue;
+    const rawModel = typeof entry.model === "string" ? entry.model.trim() : "";
+    const normalized = rawModel ? spec.normalizeModel(rawModel) : defaultRuntimeModel;
+    if (!normalized) continue;
+    resolved.push({ slug: normalized, effort: entry.effort || "" });
+  }
+  return resolved;
+}
+
+function formatSheetEntry(slug, effort, defaultEffort, supportsEffort) {
+  if (!supportsEffort) return slug;
+  const cleanEffort = typeof effort === "string" && VALID_EFFORTS.has(effort.trim()) ? effort.trim() : "";
+  if (cleanEffort && cleanEffort !== defaultEffort) {
+    return `${slug} @${cleanEffort}`;
+  }
+  return slug;
+}
+
+function parseSessionHookLine(content) {
+  if (typeof content !== "string") return null;
+  const cleaned = content.replace(/^\uFEFF/, "");
+  let found = null;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const match = /^session hook\s*:\s*(on|off)\s*$/.exec(rawLine.trim());
+    if (match) found = match[1];
+  }
+  return found;
+}
+
+function hasPstackIncludeLine(content) {
+  return content
+    .split(/\r?\n/)
+    .some((line) => /^@.*pstack-models\.md$/.test(line.trim()));
+}
+
+function isPermissionError(error) {
+  return error?.code === "EACCES" || error?.code === "EPERM";
+}
+
+function collectReferencedRuntimes(globalConfig) {
+  const referenced = new Set();
+  if (!isPlainObject(globalConfig)) return referenced;
+  if (VALID_HARNESSES.has(globalConfig.defaultHarness)) {
+    referenced.add(globalConfig.defaultHarness);
+  }
+  if (isPlainObject(globalConfig.roles)) {
+    for (const target of Object.values(globalConfig.roles)) {
+      if (isPlainObject(target) && VALID_HARNESSES.has(target.harness)) {
+        referenced.add(target.harness);
+      }
+    }
+  }
+  if (isPlainObject(globalConfig.reviews)) {
+    for (const panelName of ["default", "interrogate", "thermos", "arena"]) {
+      const list = globalConfig.reviews[panelName];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (isPlainObject(entry) && VALID_HARNESSES.has(entry.harness)) {
+          referenced.add(entry.harness);
+        }
+      }
+    }
+    const gateList = globalConfig.reviews.queueGate?.reviewers;
+    if (Array.isArray(gateList)) {
+      for (const entry of gateList) {
+        if (isPlainObject(entry) && VALID_HARNESSES.has(entry.harness)) {
+          referenced.add(entry.harness);
+        }
+      }
+    }
+  }
+  return referenced;
+}
+
+function selectTargetRuntimes(globalConfig, { home, env, runtimes }) {
+  if (runtimes !== null && runtimes !== undefined) {
+    if (!Array.isArray(runtimes)) {
+      throw new Error("runtimes must be an array of runtime names");
+    }
+    const validated = [];
+    for (const runtimeName of runtimes) {
+      if (!VALID_HARNESSES.has(runtimeName)) {
+        throw new Error(`Unknown runtime "${runtimeName}" (expected ${PSTACK_RUNTIME_ORDER.join(", ")})`);
+      }
+      if (!validated.includes(runtimeName)) validated.push(runtimeName);
+    }
+    return validated;
+  }
+
+  const referenced = collectReferencedRuntimes(globalConfig);
+  return PSTACK_RUNTIME_ORDER.filter((runtimeName) => {
+    if (referenced.has(runtimeName)) return true;
+    return existsSync(PSTACK_RUNTIMES[runtimeName].resolveConfigDir({ home, env }));
+  });
+}
+
+export function renderPstackSheet(runtime, globalConfig, { existingSessionHook = null } = {}) {
+  const spec = PSTACK_RUNTIMES[runtime];
+  if (!spec) {
+    throw new Error(`Unknown runtime "${runtime}" (expected ${PSTACK_RUNTIME_ORDER.join(", ")})`);
+  }
+
+  const cfg = isPlainObject(globalConfig) ? globalConfig : {};
+  const defaultHarness = typeof cfg.defaultHarness === "string" ? cfg.defaultHarness : "";
+  const defaultRuntimeModel =
+    spec.useDefaultModelFallback && defaultHarness === runtime ? spec.normalizeModel(cfg.defaultModel) : null;
+  const defaultEffort =
+    typeof cfg.defaultEffort === "string" && VALID_EFFORTS.has(cfg.defaultEffort.trim())
+      ? cfg.defaultEffort.trim()
+      : "session";
+  const sessionHook =
+    existingSessionHook === "off"
+      ? "off"
+      : VALID_SESSION_HOOKS.has(cfg.sessionHook)
+        ? cfg.sessionHook
+        : "on";
+
+  const rolesObj = isPlainObject(cfg.roles) ? cfg.roles : {};
+  const reviewsObj = isPlainObject(cfg.reviews) ? cfg.reviews : {};
+
+  const fallbackForRole = (roleLabel) => {
+    const roleDefault = spec.roleFallbackOverrides[roleLabel] || spec.defaultRoleFallback;
+    if (roleLabel === "strongest judgment" && !spec.strongestUsesDefaultModel) {
+      return roleDefault;
+    }
+    return defaultRuntimeModel || roleDefault;
+  };
+
+  const resolveCrossJudgePool = () => {
+    const pool = [];
+    const addSlug = (slug) => {
+      if (slug && spec.isCrossJudgeCandidate(slug) && !pool.includes(slug)) {
+        pool.push(slug);
+      }
+    };
+    for (const entry of resolvePanelRoleEntries(reviewsObj.arena, runtime, spec, defaultHarness, defaultRuntimeModel)) {
+      addSlug(entry.slug);
+    }
+    for (const entry of resolvePanelRoleEntries(reviewsObj.default, runtime, spec, defaultHarness, defaultRuntimeModel)) {
+      addSlug(entry.slug);
+    }
+    const judgmentEntry = resolveSingleRoleEntry(rolesObj.judgment, runtime, spec, defaultHarness, null);
+    if (judgmentEntry) addSlug(judgmentEntry.slug);
+    if (defaultRuntimeModel) addSlug(defaultRuntimeModel);
+    return pool.length > 0 ? pool : [...spec.crossJudgeFallback];
+  };
+
+  const roleLines = [];
+  for (const roleLabel of PSTACK_ROLES) {
+    if (roleLabel === "arena cross-judge pool") {
+      roleLines.push(`${roleLabel}: ${resolveCrossJudgePool().join(", ")}`);
+      continue;
+    }
+
+    const singleSource = SINGLE_ROLE_SOURCES[roleLabel];
+    if (singleSource) {
+      const fallbackSlug = fallbackForRole(roleLabel);
+      const resolved = resolveSingleRoleEntry(rolesObj[singleSource], runtime, spec, defaultHarness, fallbackSlug);
+      const formatted = resolved
+        ? formatSheetEntry(resolved.slug, resolved.effort, defaultEffort, spec.supportsEffort)
+        : fallbackSlug;
+      roleLines.push(`${roleLabel}: ${formatted}`);
+      continue;
+    }
+
+    const panelSource = PANEL_ROLE_SOURCES[roleLabel];
+    const specificEntries = resolvePanelRoleEntries(
+      reviewsObj[panelSource],
+      runtime,
+      spec,
+      defaultHarness,
+      defaultRuntimeModel,
+    );
+    const panelEntries =
+      specificEntries.length > 0
+        ? specificEntries
+        : resolvePanelRoleEntries(reviewsObj.default, runtime, spec, defaultHarness, defaultRuntimeModel);
+    if (panelEntries.length > 0) {
+      const formattedList = panelEntries.map((entry) =>
+        formatSheetEntry(entry.slug, entry.effort, defaultEffort, spec.supportsEffort),
+      );
+      roleLines.push(`${roleLabel}: ${formattedList.join(", ")}`);
+    } else {
+      roleLines.push(`${roleLabel}: ${fallbackForRole(roleLabel)}`);
+    }
+  }
+
+  const lines = [
+    "# pstack model configuration",
+    "",
+    "Generated by rafistack `/setup` from `~/.config/rafistack/config.json`. Re-run `setup-repo.mjs sync-pstack` or `/setup` to update.",
+    "",
+    ...roleLines,
+    "",
+  ];
+  if (spec.supportsEffort) {
+    lines.push(`default effort: ${defaultEffort}`);
+  }
+  lines.push(`session hook: ${sessionHook}`);
+  return `${lines.join("\n")}\n`;
+}
+
+export function syncPstackSheets(
+  globalConfig,
+  { home = homedir(), env = process.env, runtimes = null, dryRun = false, explicitSessionHook = false } = {},
+) {
+  const targetRuntimes = selectTargetRuntimes(globalConfig, { home, env, runtimes });
+  const results = [];
+
+  for (const runtimeName of targetRuntimes) {
+    const spec = PSTACK_RUNTIMES[runtimeName];
+    const configDir = spec.resolveConfigDir({ home, env });
+    const sheetPath = join(configDir, "pstack-models.md");
+    const includeSpec = spec.resolveInclude({ home, env, sheetPath });
+
+    let existingText = null;
+    let readPermissionError = null;
+    try {
+      if (existsSync(sheetPath)) {
+        existingText = readFileSync(sheetPath, "utf8");
+      }
+    } catch (error) {
+      if (isPermissionError(error)) {
+        readPermissionError = error;
+      } else {
+        throw error;
+      }
+    }
+
+    const existingSessionHook = explicitSessionHook ? null : parseSessionHookLine(existingText);
+    const content = renderPstackSheet(runtimeName, globalConfig, { existingSessionHook });
+    const changed = existingText !== content;
+    const makeResult = (status, { didChange = changed, includeUpdated = false, error = null } = {}) => ({
+      runtime: runtimeName,
+      path: sheetPath,
+      status,
+      changed: didChange,
+      includePath: includeSpec?.filePath || null,
+      includeLine: includeSpec?.line || null,
+      includeUpdated,
+      content,
+      error,
+    });
+
+    if (readPermissionError) {
+      results.push(makeResult("blocked", { didChange: false, error: readPermissionError.message }));
+      continue;
+    }
+
+    if (!dryRun && changed) {
+      try {
+        writeFileAtomic(sheetPath, content);
+      } catch (error) {
+        if (isPermissionError(error)) {
+          results.push(makeResult("blocked", { didChange: false, error: error.message }));
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    let includeUpdated = false;
+    if (includeSpec) {
+      try {
+        const existingIncludeText = existsSync(includeSpec.filePath)
+          ? readFileSync(includeSpec.filePath, "utf8")
+          : "";
+        if (!hasPstackIncludeLine(existingIncludeText)) {
+          includeUpdated = true;
+          if (!dryRun) {
+            const prefix =
+              existingIncludeText.length === 0
+                ? ""
+                : existingIncludeText.endsWith("\n")
+                  ? existingIncludeText
+                  : `${existingIncludeText}\n`;
+            writeFileAtomic(includeSpec.filePath, `${prefix}${includeSpec.line}\n`);
+          }
+        }
+      } catch (error) {
+        if (isPermissionError(error)) {
+          results.push(makeResult("blocked", { error: error.message }));
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    results.push(makeResult(dryRun ? "dry-run" : changed ? "written" : "unchanged", { includeUpdated }));
+  }
+
+  return results;
 }
 
 function ensureLocalGitignore(root, { dryRun = false } = {}) {
@@ -963,7 +1392,10 @@ export function applyToolkit(
   };
 }
 
-export function applyGlobalConfig(patch, { dryRun = false, home = homedir(), env = process.env } = {}) {
+export function applyGlobalConfig(
+  patch,
+  { dryRun = false, syncPstack = true, runtimes = null, home = homedir(), env = process.env } = {},
+) {
   const globalPath = resolveGlobalConfigPath({ home, env });
   const existing = readJsonIfExists(globalPath);
   if (existing.error) {
@@ -984,11 +1416,23 @@ export function applyGlobalConfig(patch, { dryRun = false, home = homedir(), env
     writeFileAtomic(globalPath, serialized);
   }
 
+  const pstackSheets =
+    syncPstack !== false
+      ? syncPstackSheets(merged, {
+          home,
+          env,
+          runtimes,
+          dryRun,
+          explicitSessionHook: patch?.sessionHook !== undefined,
+        })
+      : [];
+
   return {
     dryRun,
     changed,
     globalConfigPath: globalPath,
     config: merged,
+    pstackSheets,
   };
 }
 
@@ -1106,6 +1550,7 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
       defaultHarness: resolvedGlobal.defaultHarness || merged.queue.harness,
       defaultModel: resolvedGlobal.defaultModel || "",
       defaultEffort: resolvedGlobal.defaultEffort || "",
+      sessionHook: resolvedGlobal.sessionHook || "on",
       roles: resolvedGlobal.roles || {},
       reviews: resolvedGlobal.reviews || clone(DEFAULT_GLOBAL_CONFIG.reviews),
       modelOverrides: isPlainObject(resolvedGlobal.modelOverrides) ? resolvedGlobal.modelOverrides : {},
@@ -1125,6 +1570,8 @@ function parseArgs(argv) {
     configFile: null,
     ensureGitignore: true,
     dryRun: false,
+    syncPstack: true,
+    runtimes: null,
   };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
@@ -1133,7 +1580,21 @@ function parseArgs(argv) {
     else if (arg === "--config-file") opts.configFile = rest[++i];
     else if (arg === "--no-gitignore") opts.ensureGitignore = false;
     else if (arg === "--ensure-gitignore") opts.ensureGitignore = true;
-    else if (arg === "--dry-run") opts.dryRun = true;
+    else if (arg === "--no-sync-pstack") opts.syncPstack = false;
+    else if (arg === "--runtimes") {
+      const raw = rest[++i];
+      if (!raw || raw.startsWith("-")) {
+        throw new Error("--runtimes requires a comma-separated list (claude,antigravity,codex)");
+      }
+      const parsed = raw
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (parsed.length === 0) {
+        throw new Error("--runtimes must include at least one runtime (claude,antigravity,codex)");
+      }
+      opts.runtimes = parsed;
+    } else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--help" || arg === "-h") return { command: "help", opts };
     else throw new Error(`Unknown argument: ${arg}`);
   }
@@ -1149,13 +1610,14 @@ function readPatchArg(opts) {
   return {};
 }
 
-const USAGE = `Usage: node setup-repo.mjs <detect|apply|apply-global|apply-local|effective> [options]
+const USAGE = `Usage: node setup-repo.mjs <detect|apply|apply-global|apply-local|sync-pstack|effective> [options]
 
 Commands:
   detect        Inspect root + monorepo subpackages, git branches, harnesses, hooks, and configs
   apply         Idempotently merge and validate .agents/toolkit.json (and update .gitignore)
-  apply-global  Idempotently merge and validate ~/.config/rafistack/config.json
+  apply-global  Idempotently merge and validate ~/.config/rafistack/config.json and sync pstack-models.md
   apply-local   Idempotently merge and validate .agents/toolkit.local.json (gitignored)
+  sync-pstack   Regenerate native pstack-models.md sheets from ~/.config/rafistack/config.json
   effective     Resolve merged defaults + global + .agents/toolkit.json + .agents/toolkit.local.json
 
 Options:
@@ -1163,21 +1625,23 @@ Options:
   --config-json <json>   JSON patch object for apply / apply-global / apply-local
   --config-file <path>   Path to JSON patch file for apply / apply-global / apply-local
   --no-gitignore         Skip adding .agents/toolkit.local.json to .gitignore
+  --no-sync-pstack       Skip syncing pstack-models.md sheets during apply-global
+  --runtimes <csv>       Limit pstack-models.md sync to comma-separated runtimes (claude,antigravity,codex)
   --dry-run              Preview changes without writing files
 `;
 
-export function main(argv) {
+export function main(argv, { home = homedir(), env = process.env } = {}) {
   const { command, opts } = parseArgs(argv);
   if (command === "help") {
     console.log(USAGE);
     return 0;
   }
   if (command === "detect") {
-    console.log(JSON.stringify(detectRepo(opts.repo), null, 2));
+    console.log(JSON.stringify(detectRepo(opts.repo, { home, env }), null, 2));
     return 0;
   }
   if (command === "effective") {
-    console.log(JSON.stringify(resolveEffectiveConfig(opts.repo), null, 2));
+    console.log(JSON.stringify(resolveEffectiveConfig(opts.repo, { home, env }), null, 2));
     return 0;
   }
   if (command === "apply") {
@@ -1191,8 +1655,34 @@ export function main(argv) {
   }
   if (command === "apply-global") {
     const patch = readPatchArg(opts);
-    const result = applyGlobalConfig(patch, { dryRun: opts.dryRun });
+    const result = applyGlobalConfig(patch, {
+      dryRun: opts.dryRun,
+      syncPstack: opts.syncPstack,
+      runtimes: opts.runtimes,
+      home,
+      env,
+    });
     console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  if (command === "sync-pstack") {
+    const globalPath = resolveGlobalConfigPath({ home, env });
+    const existing = readJsonIfExists(globalPath);
+    if (existing.error) {
+      throw new Error(existing.error);
+    }
+    const merged = deepMerge(clone(DEFAULT_GLOBAL_CONFIG), existing.data || {});
+    const errors = validateGlobalConfig(merged);
+    if (errors.length) {
+      throw new Error(`Invalid global config:\n- ${errors.join("\n- ")}`);
+    }
+    const pstackSheets = syncPstackSheets(merged, {
+      home,
+      env,
+      runtimes: opts.runtimes,
+      dryRun: opts.dryRun,
+    });
+    console.log(JSON.stringify({ dryRun: opts.dryRun, globalConfigPath: globalPath, pstackSheets }, null, 2));
     return 0;
   }
   if (command === "apply-local") {
@@ -1200,6 +1690,8 @@ export function main(argv) {
     const result = applyLocalOverrides(opts.repo, patch, {
       ensureGitignore: opts.ensureGitignore,
       dryRun: opts.dryRun,
+      home,
+      env,
     });
     console.log(JSON.stringify(result, null, 2));
     return 0;
