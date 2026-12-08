@@ -2,17 +2,20 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const VALID_PROVIDERS = new Set(["linear", "github", "local"]);
@@ -1061,14 +1064,71 @@ export function validateGlobalConfig(config) {
   return errors;
 }
 
+function resolveSymlinkStep(baseDir, rawTarget) {
+  const root = isAbsolute(rawTarget) ? parse(rawTarget).root : "";
+  let curr = root || baseDir;
+  const parts = rawTarget.slice(root.length).split(/[\\/]+/);
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      curr = dirname(realpathSync(curr));
+    } else {
+      curr = join(curr, part);
+    }
+  }
+  return curr;
+}
+
+function resolveAtomicTarget(filePath) {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (error) {
+    if (error?.code === "ENOENT") return filePath;
+    throw error;
+  }
+  if (!stat.isSymbolicLink()) return filePath;
+
+  try {
+    return realpathSync(filePath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+
+  let current = filePath;
+  for (let hops = 0; hops <= 40; hops += 1) {
+    let linkStat;
+    try {
+      linkStat = lstatSync(current);
+    } catch (error) {
+      if (error?.code === "ENOENT") return current;
+      throw error;
+    }
+    if (!linkStat.isSymbolicLink()) return current;
+    if (hops === 40) break;
+    const parentDir = dirname(current);
+    let baseDir = parentDir;
+    try {
+      baseDir = realpathSync(parentDir);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    current = resolveSymlinkStep(baseDir, readlinkSync(current));
+  }
+  const error = new Error(`Too many levels of symbolic links: ${filePath}`);
+  error.code = "ELOOP";
+  throw error;
+}
+
 function writeFileAtomic(filePath, content) {
-  const dir = dirname(filePath);
+  const targetPath = resolveAtomicTarget(filePath);
+  const dir = dirname(targetPath);
   mkdirSync(dir, { recursive: true });
   const tempDir = mkdtempSync(join(dir, ".rafistack-tmp-"));
   const tempFile = join(tempDir, "file");
   try {
     writeFileSync(tempFile, content, "utf8");
-    renameSync(tempFile, filePath);
+    renameSync(tempFile, targetPath);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -1230,7 +1290,7 @@ function hasPstackIncludeLine(content) {
 }
 
 function isPermissionError(error) {
-  return error?.code === "EACCES" || error?.code === "EPERM";
+  return error?.code === "EACCES" || error?.code === "EPERM" || error?.code === "EROFS";
 }
 
 function collectReferencedRuntimes(globalConfig) {

@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -725,5 +736,135 @@ test("loadPstackDefaults resolves models.json roles and cross-provider install f
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("applyGlobalConfig and syncPstackSheets preserve live and dangling symlinks and reject symlink loops", () => {
+  const fakeHome = makeTempDir("rafistack-symlink-home-");
+  const dotfilesDir = makeTempDir("rafistack-symlink-dotfiles-");
+  try {
+    const claudeDir = join(fakeHome, ".claude");
+    const configDir = join(fakeHome, ".config", "rafistack");
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+
+    const realClaudeMd = join(dotfilesDir, "claude", "CLAUDE.md");
+    mkdirSync(dirname(realClaudeMd), { recursive: true });
+    writeFileSync(realClaudeMd, "# Personal rules\n");
+    const linkedClaudeMd = join(claudeDir, "CLAUDE.md");
+    const relClaudeMdTarget = relative(claudeDir, realClaudeMd);
+    symlinkSync(relClaudeMdTarget, linkedClaudeMd);
+
+    const realConfigPath = join(dotfilesDir, "rafistack", "config.json");
+    mkdirSync(dirname(realConfigPath), { recursive: true });
+    writeFileSync(realConfigPath, "{}\n");
+    const linkedConfigPath = join(configDir, "config.json");
+    symlinkSync(realConfigPath, linkedConfigPath);
+
+    const danglingSheetTarget = join(dotfilesDir, "new-dir", "pstack-models.md");
+    const linkedSheetPath = join(claudeDir, "pstack-models.md");
+    const relDanglingSheetTarget = relative(claudeDir, danglingSheetTarget);
+    symlinkSync(relDanglingSheetTarget, linkedSheetPath);
+
+    const res = applyGlobalConfig(
+      {
+        language: "en",
+        defaultHarness: "claude",
+        defaultModel: "opus",
+        defaultEffort: "high",
+      },
+      { home: fakeHome, env: {}, runtimes: ["claude"] },
+    );
+
+    assert.equal(res.changed, true);
+    assert.equal(lstatSync(linkedConfigPath).isSymbolicLink(), true);
+    assert.equal(readlinkSync(linkedConfigPath), realConfigPath);
+    assert.equal(JSON.parse(readFileSync(realConfigPath, "utf8")).defaultModel, "opus");
+
+    assert.equal(lstatSync(linkedClaudeMd).isSymbolicLink(), true);
+    assert.equal(readlinkSync(linkedClaudeMd), relClaudeMdTarget);
+    const updatedClaudeMd = readFileSync(realClaudeMd, "utf8");
+    assert.match(updatedClaudeMd, /^# Personal rules\n/);
+    assert.match(updatedClaudeMd, /@~\/\.claude\/pstack-models\.md\n$/);
+
+    assert.equal(lstatSync(linkedSheetPath).isSymbolicLink(), true);
+    assert.equal(readlinkSync(linkedSheetPath), relDanglingSheetTarget);
+    assert.equal(existsSync(danglingSheetTarget), true);
+    assert.match(readFileSync(danglingSheetTarget, "utf8"), /bug-fix: opus/);
+
+    const dotDotRoot = makeTempDir("rafistack-symlink-dotdot-");
+    try {
+      const nestedDir = join(dotDotRoot, "real", "nested");
+      mkdirSync(nestedDir, { recursive: true });
+      const dirLink = join(dotDotRoot, "dir-link");
+      symlinkSync(nestedDir, dirLink);
+      const unrelatedFile = join(dotDotRoot, "pstack-models.md");
+      writeFileSync(unrelatedFile, "do-not-touch\n");
+
+      const dotDotClaudeDir = join(dotDotRoot, "home", ".claude");
+      mkdirSync(dotDotClaudeDir, { recursive: true });
+      const trickySheet = join(dotDotClaudeDir, "pstack-models.md");
+      symlinkSync("../../dir-link/../pstack-models.md", trickySheet);
+
+      syncPstackSheets(
+        { defaultHarness: "claude", defaultModel: "opus" },
+        { home: join(dotDotRoot, "home"), env: {}, runtimes: ["claude"] },
+      );
+
+      assert.equal(readFileSync(unrelatedFile, "utf8"), "do-not-touch\n");
+      const intendedTarget = join(dotDotRoot, "real", "pstack-models.md");
+      assert.equal(existsSync(intendedTarget), true);
+      assert.match(readFileSync(intendedTarget, "utf8"), /bug-fix: opus/);
+    } finally {
+      rmSync(dotDotRoot, { recursive: true, force: true });
+    }
+
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const roHome = makeTempDir("rafistack-symlink-ro-");
+      const roTargetDir = join(roHome, "ro-target");
+      try {
+        const roClaudeDir = join(roHome, ".claude");
+        mkdirSync(roClaudeDir, { recursive: true });
+        mkdirSync(roTargetDir, { recursive: true });
+        const roClaudeMd = join(roTargetDir, "CLAUDE.md");
+        writeFileSync(roClaudeMd, "# Read-only\n");
+        const roLink = join(roClaudeDir, "CLAUDE.md");
+        symlinkSync(roClaudeMd, roLink);
+        chmodSync(roTargetDir, 0o555);
+        chmodSync(roClaudeMd, 0o444);
+
+        const roResults = syncPstackSheets(
+          { defaultHarness: "claude", defaultModel: "opus" },
+          { home: roHome, env: {}, runtimes: ["claude"] },
+        );
+        assert.equal(roResults[0].status, "blocked");
+        assert.equal(lstatSync(roLink).isSymbolicLink(), true);
+      } finally {
+        chmodSync(roTargetDir, 0o755);
+        const roClaudeMd = join(roTargetDir, "CLAUDE.md");
+        if (existsSync(roClaudeMd)) chmodSync(roClaudeMd, 0o644);
+        rmSync(roHome, { recursive: true, force: true });
+      }
+    }
+
+    const loopHome = makeTempDir("rafistack-symlink-loop-");
+    try {
+      const loopClaudeDir = join(loopHome, ".claude");
+      mkdirSync(loopClaudeDir, { recursive: true });
+      const loopA = join(loopClaudeDir, "pstack-models.md");
+      const loopB = join(loopClaudeDir, "loop-b.md");
+      symlinkSync(loopB, loopA);
+      symlinkSync(loopA, loopB);
+      assert.throws(
+        () => syncPstackSheets({ defaultHarness: "claude", defaultModel: "opus" }, { home: loopHome, env: {}, runtimes: ["claude"] }),
+        (error) => error?.code === "ELOOP",
+      );
+      assert.equal(lstatSync(loopA).isSymbolicLink(), true);
+    } finally {
+      rmSync(loopHome, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(dotfilesDir, { recursive: true, force: true });
   }
 });
