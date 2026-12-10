@@ -269,6 +269,14 @@ export function parseT3Model(model) {
   return { provider: model.slice(0, slash), model: model.slice(slash + 1) };
 }
 
+// Each T3 provider names its reasoning-effort option differently.
+function t3EffortOptionId(provider) {
+  const id = provider.toLowerCase();
+  if (id.includes("codex")) return "reasoningEffort";
+  if (id.includes("antigravity")) return "thought_level";
+  return "effort";
+}
+
 export function buildRuntimeInvocation({
   harness,
   model = "",
@@ -313,8 +321,7 @@ export function buildRuntimeInvocation({
       if (t3Model) {
         args.push("--provider", t3Model.provider, "--model", t3Model.model);
         if (trimmedEffort) {
-          const optionId = t3Model.provider.toLowerCase().includes("codex") ? "reasoningEffort" : "effort";
-          args.push("--option", `${optionId}=${trimmedEffort}`);
+          args.push("--option", `${t3EffortOptionId(t3Model.provider)}=${trimmedEffort}`);
         }
       }
       args.push("--wait", "--json");

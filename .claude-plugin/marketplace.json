@@ -9,7 +9,7 @@
       "name": "rafistack",
       "source": "./plugins/rafistack",
       "description": "Rafi Stack bundles the pstack execution stack, Matt Pocock planning skills, and autonomous Linear queue tooling for Antigravity, Claude Code, and Codex.",
-      "version": "0.2.6"
+      "version": "0.2.7"
     }
   ]
 }

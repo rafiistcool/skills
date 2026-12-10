@@ -554,6 +554,10 @@ test("buildRuntimeInvocation starts a t3 thread in its own worktree and parses t
   assert.ok(codex.args.includes("reasoningEffort=xhigh"));
   assert.ok(!codex.args.includes("--branch"));
 
+  const antigravity = buildRuntimeInvocation({ harness: "t3", model: "antigravity/gemini-4-neon", effort: "high", prompt: "p", repoRoot: "/r", baseRef: "main" });
+  assert.ok(antigravity.args.includes("thought_level=high"));
+  assert.ok(!antigravity.args.includes("effort=high"));
+
   const projectDefault = buildRuntimeInvocation({ harness: "t3", effort: "high", prompt: "p", repoRoot: "/r", baseRef: "main" });
   assert.ok(!projectDefault.args.includes("--provider") && !projectDefault.args.includes("--option"));
 
