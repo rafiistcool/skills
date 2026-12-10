@@ -1,6 +1,6 @@
 {
   "name": "rafistack",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Rafi Stack bundles the pstack execution stack, selected Matt Pocock planning skills, and autonomous orchestration for Antigravity, Claude Code, and Codex. On Codex, tool names resolve via skills/poteto-mode/references/codex-tools.md.",
   "author": {
     "name": "Rafael Till"
