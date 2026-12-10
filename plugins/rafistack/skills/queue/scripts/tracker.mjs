@@ -189,6 +189,25 @@ export function createLinearTracker({ team, apiKey = process.env.LINEAR_API_KEY,
       }
     },
 
+    /** Undoes markNeedsHuman: the ticket carries the ready label again. */
+    async markResumed(issue, { readyLabel, blockedLabel }) {
+      const readyId = await ensureLabelId(readyLabel);
+      const nextLabelIds = new Set(
+        Object.entries(issue.labelIds || {})
+          .filter(([name]) => name !== blockedLabel)
+          .map(([, id]) => id),
+      );
+      nextLabelIds.add(readyId);
+      await linearGraphQL(
+        apiKey,
+        `mutation ResumeIssue($id: String!, $labelIds: [String!]!) {
+          issueUpdate(id: $id, input: { labelIds: $labelIds }) { success }
+        }`,
+        { id: issue.internalId, labelIds: [...nextLabelIds] },
+        fetchImpl,
+      );
+    },
+
     async markMerged(issue, { readyLabel, comment }) {
       const meta = await getTeamMeta();
       const completedState = meta.states.nodes.find((s) => s.type === "completed");
@@ -305,6 +324,10 @@ export function createLocalTracker({ repoRoot }) {
 
     async markMerged(issue, { comment }) {
       updateLocalStatus(issue, "merged", comment);
+    },
+
+    async markResumed(issue, { readyLabel }) {
+      updateLocalStatus(issue, readyLabel);
     },
   };
 }

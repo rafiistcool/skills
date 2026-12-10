@@ -8,7 +8,7 @@ import {
   VALID_EFFORTS,
   VALID_MERGE_LEVELS,
 } from "../../setup/scripts/setup-repo.mjs";
-import { buildStatusReport, createJobs, formatMorningBrief, settleJobs, tickOnce } from "./runner.mjs";
+import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, settleJobs, tickOnce } from "./runner.mjs";
 import { QueueStore, resolveQueueStateDir } from "./state.mjs";
 import { createTracker } from "./tracker.mjs";
 import { parseT3Model } from "./worker.mjs";
@@ -39,7 +39,8 @@ Options:
   --base-branch <branch>   Override target integration branch (e.g. v0.17)
   --review-harness <name>  Override PR review gate harness (antigravity|claude|codex|t3|none)
   --review-model <name>    Override PR review gate model for this run
-  --retry <id>             Requeue a needs_human ticket when resuming
+  --retry <id>             Requeue a needs_human ticket when resuming (fresh worker)
+  --fix <id>               Send a needs_human ticket's review findings back to its T3 worker thread
   --dry-run              Show planned actions without launching workers or merging
   --json                 Emit machine-readable JSON output
   --help                 Show this help
@@ -66,6 +67,7 @@ function parseArgs(argv) {
     reviewHarness: null,
     reviewModel: null,
     retryId: null,
+    fixId: null,
     dryRun: false,
     json: false,
   };
@@ -87,6 +89,7 @@ function parseArgs(argv) {
     else if (arg === "--review-harness") opts.reviewHarness = rest[++i];
     else if (arg === "--review-model") opts.reviewModel = rest[++i];
     else if (arg === "--retry") opts.retryId = rest[++i];
+    else if (arg === "--fix") opts.fixId = rest[++i];
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") return { command: "help", opts };
@@ -214,10 +217,20 @@ export async function main(argv) {
         rereview: [],
       });
     }
-    if (opts.json) console.log(JSON.stringify({ meta, retried }, null, 2));
+    let fixing = null;
+    if (opts.fixId) {
+      fixing = resumeFixLoop({ store, ticketId: opts.fixId, config });
+      const tracker = createTracker(config, { repoRoot: effective.repoRoot });
+      const issue = (await tracker.fetchIssues()).find((i) => i.id === opts.fixId);
+      if (issue) {
+        await tracker.markResumed(issue, { readyLabel: config.tracker.labels.ready, blockedLabel: config.tracker.labels.blocked });
+      }
+    }
+    if (opts.json) console.log(JSON.stringify({ meta, retried, fixing }, null, 2));
     else {
       console.log(`Queue resumed for ${effective.repoRoot}.`);
       if (retried) console.log(`Requeued ${retried.id} for retry.`);
+      if (fixing) console.log(`Sent ${fixing.id}'s review findings back to its worker thread (fix round 1).`);
     }
     return 0;
   }

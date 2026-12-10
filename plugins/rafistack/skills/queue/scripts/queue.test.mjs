@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
 import { evaluateMergeGate, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
-import { buildStatusReport, createJobs, formatMorningBrief, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
+import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
 import { createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
@@ -936,6 +936,15 @@ test("the review fix loop escalates after maxFixRounds and when the worker decli
     assert.equal(result.status, "needs_human");
     assert.match(store.readTicket("ENG-4").lastError, /after 1 fix round/);
     assert.deepEqual(removed, ["/t3/wt/r"], "an escalated reviewer's kept worktree is removed");
+    // The findings stay on the ticket, so `resume --fix` can send them to the worker thread.
+    const escalatedTicket = store.readTicket("ENG-4");
+    assert.deepEqual(escalatedTicket.reviewFindings, [{ label: "t3", details: "- still broken" }]);
+    assert.equal(escalatedTicket.rereview[0].threadId, "mcp:r");
+    const resumed = resumeFixLoop({ store, ticketId: "ENG-4", config });
+    assert.equal(resumed.status, "fixing");
+    assert.equal(resumed.fixRound, 1);
+    assert.equal(resumed.pid, null);
+    assert.throws(() => resumeFixLoop({ store, ticketId: "ENG-4", config }), /only resumes a needs_human ticket/);
 
     store.createTicket({ id: "ENG-5", specId: null, title: "Decline", maxRetries: 2 });
     store.transitionTicket("ENG-5", "running", { attempt: 1, threadId: "mcp:worker5" });
@@ -956,6 +965,10 @@ test("the review fix loop escalates after maxFixRounds and when the worker decli
       },
     });
     assert.equal(declined.status, "needs_human");
+    store.createTicket({ id: "ENG-6", specId: null, title: "CI failed", maxRetries: 1 });
+    store.transitionTicket("ENG-6", "running", { attempt: 1, threadId: "mcp:w6" });
+    store.transitionTicket("ENG-6", "needs_human", { prNumber: 6, lastFailedCheck: "ci" });
+    assert.throws(() => resumeFixLoop({ store, ticketId: "ENG-6", config }), /no stored review findings \(it escalated for: ci\)/);
     assert.equal(store.readTicket("ENG-5").lastFailedCheck, "review-fix-declined");
     assert.deepEqual(escalated, ["ENG-4", "ENG-5"]);
   } finally {
@@ -1126,6 +1139,7 @@ test("the review gate starts all reviewers at once", { timeout: 5000 }, async ()
     // Each reviewer finishes only once both have started, so a gate that
     // waits for one before starting the next never gets here.
     let started = 0;
+    const reviewPrompts = [];
     let bothStarted;
     const barrier = new Promise((resolveBarrier) => {
       bothStarted = resolveBarrier;
@@ -1141,6 +1155,7 @@ test("the review gate starts all reviewers at once", { timeout: 5000 }, async ()
       deps: {
         removeWorktreeAndBranch: (args) => removed.push(args.worktreePath),
         spawnReviewerProcess: (args) => {
+          reviewPrompts.push(args.prompt);
           started += 1;
           if (started === 2) bothStarted();
           const index = args.model.startsWith("antigravity") ? 1 : 0;
@@ -1157,6 +1172,7 @@ test("the review gate starts all reviewers at once", { timeout: 5000 }, async ()
     assert.equal(result.changesRequested.length, 1);
     assert.equal(result.changesRequested[0].threadId, "mcp:r1");
     assert.deepEqual(removed, ["/wt/r0"], "the approving reviewer's worktree goes, the requesting one stays for the re-review");
+    assert.ok(reviewPrompts.every((p) => /AGENTS\.md/.test(p)), "reviewers are told to apply the repository's rules");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

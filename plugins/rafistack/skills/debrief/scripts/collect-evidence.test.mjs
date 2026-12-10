@@ -100,3 +100,41 @@ test("collectDebriefEvidence reports hasEvidence=false for a clean repo with gua
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test("collectDebriefEvidence counts per-package commands and reports committed hooks that are not enabled", () => {
+  const dir = makeTempDir("rafistack-debrief-packages-");
+  const fakeHome = makeTempDir("rafistack-debrief-home-");
+  try {
+    initRepoWithCommit(dir);
+    mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
+    writeFileSync(join(dir, ".github", "workflows", "ci.yml"), "name: CI\n");
+    mkdirSync(join(dir, ".githooks"), { recursive: true });
+    writeFileSync(join(dir, ".githooks", "pre-push"), "#!/bin/sh\n");
+    applyToolkit(
+      dir,
+      {
+        tracker: { team: "ENG" },
+        packages: {
+          web: { path: "web", commands: { test: "npm test", lint: "npm run lint", typecheck: "tsc", build: "vite build" } },
+        },
+      },
+      { home: fakeHome, env: {} },
+    );
+    const stateDir = join(dir, ".state");
+
+    const before = collectDebriefEvidence(dir, { stateDir, home: fakeHome, env: {} });
+    assert.deepEqual(before.repo.missingCommands, []);
+    assert.deepEqual(before.repo.disabledHookDirs, [".githooks"]);
+    assert.deepEqual(before.repo.guardrailGaps, [
+      "Git hooks in .githooks/ are not enabled in this clone (git config core.hooksPath .githooks)",
+    ]);
+
+    execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd: dir });
+    const after = collectDebriefEvidence(dir, { stateDir, home: fakeHome, env: {} });
+    assert.deepEqual(after.repo.disabledHookDirs, []);
+    assert.equal(after.repo.guardrailGaps.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

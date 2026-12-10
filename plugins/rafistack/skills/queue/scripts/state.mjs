@@ -42,7 +42,8 @@ const ALLOWED_TRANSITIONS = Object.freeze({
   ready_for_human: new Set(["merging", "merged", "needs_human"]),
   merging: new Set(["merged", "pr_open", "retrying", "needs_human"]),
   merged: new Set([]),
-  needs_human: new Set(["queued", "retrying"]),
+  // `resume --fix` sends an escalated ticket's review findings back to its worker thread.
+  needs_human: new Set(["queued", "retrying", "fixing"]),
 });
 
 export function isProcessAlive(pid) {

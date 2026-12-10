@@ -242,6 +242,7 @@ export function buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }) {
     "",
     "## Instructions",
     "- Inspect the full diff and changed files. Do not modify tracked files, commit, or merge.",
+    "- Read the repository's root agent rules (AGENTS.md, or CLAUDE.md when there is none). A change that breaks one of those rules is blocking, even when it does not crash.",
     "- Focus on real bugs, regressions, security issues, missing edge cases, and violations of the ticket intent.",
     "- Ignore pure style nits or speculative future risks.",
     "- Verify any non-trivial concern against the actual code (or run a read-only check/test).",

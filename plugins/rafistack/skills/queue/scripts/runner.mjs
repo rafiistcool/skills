@@ -400,6 +400,27 @@ export async function runReviewFix({ store, ticket, issue, config, tracker, deps
 }
 
 /**
+ * Sends an escalated ticket's stored review findings back to its T3 worker
+ * thread (`resume --fix`), with a fresh budget of fix rounds. Throws when the
+ * ticket has no worker thread or no findings to send.
+ */
+export function resumeFixLoop({ store, ticketId, config }) {
+  const ticket = store.readTicket(ticketId);
+  if (!ticket) throw new Error(`Ticket "${ticketId}" not found in queue state`);
+  if (ticket.status !== "needs_human") {
+    throw new Error(`Ticket ${ticketId} is ${ticket.status}; --fix only resumes a needs_human ticket`);
+  }
+  if (config.queue?.harness !== "t3" || !ticket.threadId) {
+    throw new Error(`Ticket ${ticketId} has no T3 worker thread to send findings to; use --retry for a fresh worker`);
+  }
+  if (!ticket.prNumber && !ticket.prUrl) throw new Error(`Ticket ${ticketId} has no PR to fix`);
+  if (!ticket.reviewFindings?.length) {
+    throw new Error(`Ticket ${ticketId} has no stored review findings (it escalated for: ${ticket.lastFailedCheck || "unknown"})`);
+  }
+  return store.transitionTicket(ticketId, "fixing", { pid: null, fixRound: 1, lastError: null, lastFailedCheck: null });
+}
+
+/**
  * Polls every `waiting` ticket's T3 thread. Once the human has answered and the
  * thread has finished, its last reply is handled like a worker's final output.
  */

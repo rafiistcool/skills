@@ -619,6 +619,17 @@ async function handleChangesRequested({ store, ticket, issue, config, tracker, r
   for (const c of reviewResult.changesRequested) {
     if (c.worktreePath) removeWorkspace({ repoRoot: store.repoRoot, worktreePath: c.worktreePath });
   }
+  // Keep the findings and reviewer threads, so `resume --fix` can send them to
+  // the worker thread later; the re-review re-creates a removed worktree.
+  ticket = store.transitionTicket(ticket.id, ticket.status, {
+    reviewFindings: reviewResult.changesRequested.map(({ label, details }) => ({ label, details })),
+    rereview: reviewResult.changesRequested.map(({ reviewerIndex, label, threadId, worktreePath }) => ({
+      reviewerIndex,
+      label,
+      threadId,
+      worktreePath,
+    })),
+  });
   return await handleFailure({
     store,
     ticket,

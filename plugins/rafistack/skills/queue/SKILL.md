@@ -42,8 +42,9 @@ Map the user's request to one of these CLI subcommands:
   ```
 - **Resume (and optionally retry a `needs-human` ticket):**
   ```bash
-  node <queue-skill-dir>/scripts/cli.mjs resume --repo <repo-root> [--retry <ticket-id>]
+  node <queue-skill-dir>/scripts/cli.mjs resume --repo <repo-root> [--retry <ticket-id> | --fix <ticket-id>]
   ```
+  `--retry` starts the ticket over with a fresh worker. `--fix` sends an escalated ticket's stored review findings back to its T3 worker thread for another set of fix rounds, and puts the ready label back in the tracker.
 
 ## Workers as T3 Code threads (`t3` harness)
 

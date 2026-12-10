@@ -58,6 +58,27 @@ function inspectRootAgentDocs(repoRoot) {
   return docs;
 }
 
+const HOOK_DIRS = [".githooks", "githooks", ".hooks"];
+const HOOK_NAMES = ["pre-commit", "pre-push", "commit-msg"];
+
+/** Committed hook folders that `core.hooksPath` does not point at, so their hooks never run. */
+function findDisabledHookDirs(repoRoot) {
+  let hooksPath = "";
+  try {
+    hooksPath = execFileSync("git", ["-C", repoRoot, "config", "--get", "core.hooksPath"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    // Not set.
+  }
+  const enabled = hooksPath ? resolve(repoRoot, hooksPath) : null;
+  return HOOK_DIRS.filter(
+    (dir) =>
+      HOOK_NAMES.some((name) => existsSync(join(repoRoot, dir, name))) && resolve(repoRoot, dir) !== enabled,
+  );
+}
+
 function collectGitFriction(repoRoot, { since = null, maxCommits = 30 } = {}) {
   const args = ["-C", repoRoot, "log", `-n`, String(maxCommits), "--pretty=format:%H%x1f%s%x1f%aI"];
   if (since) args.push(`--since=${since}`);
@@ -142,10 +163,15 @@ export function collectDebriefEvidence(
 
   const ciWorkflows = hasCiWorkflows(root);
   const rootAgentDocs = inspectRootAgentDocs(root);
-  const commands = effective.config.commands || {};
+  // A command counts when the root or any package defines it.
+  const commandSets = [
+    effective.config.commands || {},
+    ...Object.values(effective.config.packages || {}).map((pkg) => pkg?.commands || {}),
+  ];
   const missingCommands = ["test", "lint", "typecheck", "build"].filter(
-    (k) => !(typeof commands[k] === "string" && commands[k].trim()),
+    (k) => !commandSets.some((commands) => typeof commands[k] === "string" && commands[k].trim()),
   );
+  const disabledHookDirs = findDisabledHookDirs(root);
 
   const guardrailGaps = [];
   if (!effective.sources.project) {
@@ -156,6 +182,9 @@ export function collectDebriefEvidence(
   }
   if (missingCommands.includes("test")) {
     guardrailGaps.push("No test command configured in .agents/toolkit.json");
+  }
+  for (const dir of disabledHookDirs) {
+    guardrailGaps.push(`Git hooks in ${dir}/ are not enabled in this clone (git config core.hooksPath ${dir})`);
   }
   for (const doc of rootAgentDocs) {
     if (doc.bloated) {
@@ -183,6 +212,7 @@ export function collectDebriefEvidence(
     repo: {
       hasToolkit: Boolean(effective.sources.project),
       gitHooks: detected.gitHooks,
+      disabledHookDirs,
       ciWorkflows,
       missingCommands,
       rootAgentDocs,
