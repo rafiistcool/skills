@@ -1,7 +1,7 @@
 {
   "name": "rafistack",
   "displayName": "Rafi Stack",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "description": "Rafi Stack bundles the pstack execution stack, selected Matt Pocock planning skills, and autonomous orchestration for Antigravity, Claude Code, and Codex.",
   "author": {
     "name": "Rafael Till"

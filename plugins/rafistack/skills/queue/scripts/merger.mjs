@@ -304,24 +304,20 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
   const removeWorkspace = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
   const refreshCheckout = deps.refreshReviewCheckout || refreshReviewCheckout;
   const rereview = new Map((ticket.rereview || []).map((r) => [r.reviewerIndex, r]));
-  const changesRequested = [];
 
-  for (let i = 0; i < reviewers.length; i++) {
-    if (rereview.size > 0 && !rereview.has(i)) continue;
-    const reviewer = reviewers[i];
+  // Every reviewer runs at the same time; their verdicts are judged together below.
+  const runReviewer = async (reviewer, i) => {
     const previous = rereview.get(i);
     const label = [reviewer.harness, reviewer.model].filter(Boolean).join(":");
-    const logPath = store.reviewLogPath(ticket.id, headSha || "head", i);
     const sameThread = reviewer.harness === "t3" && Boolean(previous?.threadId && previous?.worktreePath);
-
     if (sameThread) {
       try {
         refreshCheckout({ repoRoot: store.repoRoot, worktreePath: previous.worktreePath, branch: ticket.branch });
       } catch (error) {
         return {
-          ok: false,
-          failedCheck: `queue-review:${label}`,
-          reason: `Could not put reviewer ${label}'s checkout on the fixed head: ${String(error.stderr || error.message).trim().slice(0, 400)}`,
+          i,
+          label,
+          failure: `Could not put reviewer ${label}'s checkout on the fixed head: ${String(error.stderr || error.message).trim().slice(0, 400)}`,
         };
       }
     }
@@ -334,61 +330,73 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
         ? buildRereviewPrompt({ ticket, baseRef, pr })
         : buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }),
       worktreePath: ticket.worktreePath,
-      logPath,
+      logPath: store.reviewLogPath(ticket.id, headSha || "head", i),
       // A new `t3` reviewer gets its own T3 worktree, branched from the ticket branch.
       repoRoot: store.repoRoot,
       baseRef: ticket.branch,
       title: `Review ${ticket.id}${reviewer.role ? ` (${reviewer.role})` : ""}`,
       threadId: sameThread ? previous.threadId : "",
     });
-
     const outcome = await proc.done;
-    const output = proc.readLog();
-    if (outcome.waitingForHuman) {
-      // Keep the reviewer's worktree so the question can still be answered in T3.
-      return {
-        ok: false,
-        escalate: true,
-        failedCheck: `queue-review:${label}`,
-        reason: `Reviewer ${label} asked a question instead of giving a verdict${outcome.thread?.link ? `: ${outcome.thread.link}` : ""}`,
-      };
-    }
-    const failed = Boolean(outcome.spawnError) || outcome.exitCode !== 0;
-    const parsed = failed ? null : parseReviewVerdict(output);
     const thread = outcome.thread || (sameThread ? { id: previous.threadId, worktreePath: previous.worktreePath } : null);
-    // A reviewer that requested changes keeps its worktree for the re-review in its thread.
-    if (parsed?.verdict !== "CHANGES_REQUESTED" && thread?.worktreePath) {
-      removeWorkspace({ repoRoot: store.repoRoot, worktreePath: thread.worktreePath, branch: thread.branch });
+    if (outcome.waitingForHuman) {
+      return { i, label, waiting: `Reviewer ${label} asked a question instead of giving a verdict${outcome.thread?.link ? `: ${outcome.thread.link}` : ""}` };
     }
-    if (failed) {
+    if (outcome.spawnError || outcome.exitCode !== 0) {
       return {
-        ok: false,
-        failedCheck: `queue-review:${label}`,
-        reason: outcome.spawnError
+        i,
+        label,
+        thread,
+        failure: outcome.spawnError
           ? `Reviewer ${label} failed to start: ${outcome.spawnError}`
           : `Reviewer ${label} exited with code ${outcome.exitCode}${outcome.thread?.error ? `: ${outcome.thread.error}` : ""}`,
       };
     }
+    const parsed = parseReviewVerdict(proc.readLog());
     if (parsed.verdict === "CHANGES_REQUESTED") {
       const inThread = reviewer.harness === "t3" && thread?.id && thread?.worktreePath;
-      changesRequested.push({
-        reviewerIndex: i,
-        label,
-        summary: parsed.summary,
-        details: parsed.details,
-        threadId: inThread ? thread.id : null,
-        worktreePath: inThread ? thread.worktreePath : null,
-      });
-      continue;
-    }
-    if (parsed.verdict !== "APPROVE") {
       return {
-        ok: false,
-        failedCheck: `queue-review:${label}`,
-        reason: `Reviewer ${label} did not emit REVIEW_VERDICT=APPROVE: ${parsed.summary}`,
+        i,
+        label,
+        thread,
+        changes: {
+          reviewerIndex: i,
+          label,
+          summary: parsed.summary,
+          details: parsed.details,
+          threadId: inThread ? thread.id : null,
+          worktreePath: inThread ? thread.worktreePath : null,
+        },
       };
     }
+    if (parsed.verdict !== "APPROVE") {
+      return { i, label, thread, failure: `Reviewer ${label} did not emit REVIEW_VERDICT=APPROVE: ${parsed.summary}` };
+    }
+    return { i, label, thread };
+  };
+
+  const results = await Promise.all(
+    reviewers.map((reviewer, i) => (rereview.size > 0 && !rereview.has(i) ? null : runReviewer(reviewer, i))),
+  ).then((all) => all.filter(Boolean));
+
+  const waiting = results.find((r) => r.waiting);
+  const failure = results.find((r) => r.failure);
+  // A reviewer that requested changes keeps its worktree for the re-review in
+  // its thread, unless the gate escalates instead; a waiting reviewer keeps its
+  // worktree so its question can still be answered in T3.
+  const keepForRereview = !waiting && !failure;
+  for (const r of results) {
+    if (r.waiting || !r.thread?.worktreePath) continue;
+    if (r.changes && keepForRereview) continue;
+    removeWorkspace({ repoRoot: store.repoRoot, worktreePath: r.thread.worktreePath, branch: r.thread.branch });
   }
+  if (waiting) {
+    return { ok: false, escalate: true, failedCheck: `queue-review:${waiting.label}`, reason: waiting.waiting };
+  }
+  if (failure) {
+    return { ok: false, failedCheck: `queue-review:${failure.label}`, reason: failure.failure };
+  }
+  const changesRequested = results.filter((r) => r.changes).map((r) => r.changes);
 
   if (changesRequested.length > 0) {
     return {

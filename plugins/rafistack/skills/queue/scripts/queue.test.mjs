@@ -1102,3 +1102,62 @@ test("a start-loop cycle does not wait for a running worker, so another ticket's
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the review gate starts all reviewers at once", { timeout: 5000 }, async () => {
+  const dir = makeTempDir("rafistack-q-parallel-review-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-8", specId: null, title: "Parallel", maxRetries: 2 });
+    store.transitionTicket("ENG-8", "running", { attempt: 1 });
+    const ticket = store.transitionTicket("ENG-8", "pr_open", { prUrl: "https://github.com/acme/repo/pull/8", prNumber: 8 });
+    const config = makeConfig({
+      queue: {
+        harness: "t3",
+        defaultMergeLevel: "B",
+        review: {
+          mode: "cross-provider",
+          reviewers: [
+            { harness: "t3", model: "claudeAgent/claude-opus-5-5" },
+            { harness: "t3", model: "antigravity/gemini-4-neon" },
+          ],
+        },
+      },
+    });
+    // Each reviewer finishes only once both have started, so a gate that
+    // waits for one before starting the next never gets here.
+    let started = 0;
+    let bothStarted;
+    const barrier = new Promise((resolveBarrier) => {
+      bothStarted = resolveBarrier;
+    });
+    const removed = [];
+    const result = await runQueueReviewGate({
+      store,
+      ticket,
+      issue: { id: "ENG-8", title: "Parallel" },
+      pr: { number: 8, url: ticket.prUrl, headRefOid: "sha-8" },
+      baseRef: "origin/main",
+      config,
+      deps: {
+        removeWorktreeAndBranch: (args) => removed.push(args.worktreePath),
+        spawnReviewerProcess: (args) => {
+          started += 1;
+          if (started === 2) bothStarted();
+          const index = args.model.startsWith("antigravity") ? 1 : 0;
+          const text = index === 1 ? "REVIEW_VERDICT=CHANGES_REQUESTED\n- broken" : "REVIEW_VERDICT=APPROVE";
+          return {
+            pid: 1,
+            done: barrier.then(() => ({ exitCode: 0, signal: null, spawnError: null, thread: { id: `mcp:r${index}`, worktreePath: `/wt/r${index}` } })),
+            readLog: () => text,
+          };
+        },
+      },
+    });
+    assert.equal(started, 2);
+    assert.equal(result.changesRequested.length, 1);
+    assert.equal(result.changesRequested[0].threadId, "mcp:r1");
+    assert.deepEqual(removed, ["/wt/r0"], "the approving reviewer's worktree goes, the requesting one stays for the re-review");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

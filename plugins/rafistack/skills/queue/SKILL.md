@@ -55,6 +55,10 @@ With `--harness t3` (or `queue.harness: "t3"` in `.agents/toolkit.local.json`), 
 - When a worker thread asks a question, the ticket moves to `waiting`. `brief` lists it with the thread link. Once the user answers in T3 and the thread finishes, the next cycle picks up the PR from the thread's reply. No new worker starts.
 - A `t3` reviewer (`--review-harness t3`) runs in its own T3 worktree branched from the ticket branch. The queue removes that worktree after reading the verdict.
 
+## Review gate
+
+All reviewers in `queue.review.reviewers` start at the same time on the PR's head, and their verdicts are judged together: a question from any reviewer escalates, a failed reviewer fails the gate, and otherwise every finding goes into one fix round.
+
 ## Review fix loop (`t3` harness)
 
 When a reviewer requests changes, the ticket moves to `fixing` instead of escalating:
