@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from "node:path";
 export const TICKET_STATUSES = new Set([
   "queued",
   "running",
+  "waiting",
   "retrying",
   "pr_open",
   "ready_for_human",
@@ -26,11 +27,13 @@ export const TICKET_STATUSES = new Set([
   "needs_human",
 ]);
 
-export const IN_FLIGHT_STATUSES = new Set(["running", "retrying", "pr_open", "merging"]);
+export const IN_FLIGHT_STATUSES = new Set(["running", "waiting", "retrying", "pr_open", "merging"]);
 
 const ALLOWED_TRANSITIONS = Object.freeze({
   queued: new Set(["running", "needs_human"]),
-  running: new Set(["pr_open", "retrying", "needs_human"]),
+  running: new Set(["pr_open", "waiting", "retrying", "needs_human"]),
+  // A `t3` worker thread asked a question; the queue polls it each cycle.
+  waiting: new Set(["pr_open", "retrying", "needs_human"]),
   retrying: new Set(["running", "needs_human"]),
   pr_open: new Set(["ready_for_human", "merging", "retrying", "needs_human"]),
   ready_for_human: new Set(["merging", "merged", "needs_human"]),
@@ -226,6 +229,8 @@ export class QueueStore {
       headSha: null,
       reviewedHeadSha: null,
       logPath: null,
+      threadId: null,
+      threadLink: null,
       lastError: null,
       lastFailedCheck: null,
       createdAt: now,

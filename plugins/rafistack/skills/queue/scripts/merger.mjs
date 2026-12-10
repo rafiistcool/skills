@@ -4,6 +4,7 @@ import {
   buildReviewPrompt,
   cleanupWorktree,
   parseReviewVerdict,
+  removeWorktreeAndBranch,
   spawnWorkerProcess,
 } from "./worker.mjs";
 
@@ -284,6 +285,7 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
   }
 
   const spawnReviewer = deps.spawnReviewerProcess || deps.spawnWorkerProcess || spawnWorkerProcess;
+  const removeWorkspace = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
 
   for (let i = 0; i < reviewers.length; i++) {
     const reviewer = reviewers[i];
@@ -298,17 +300,37 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
       prompt,
       worktreePath: ticket.worktreePath,
       logPath,
+      // A `t3` reviewer gets its own T3 worktree, branched from the ticket branch.
+      repoRoot: store.repoRoot,
+      baseRef: ticket.branch,
+      title: `Review ${ticket.id}${reviewer.role ? ` (${reviewer.role})` : ""}`,
     });
 
     const outcome = await proc.done;
     const output = proc.readLog();
+    if (outcome.waitingForHuman) {
+      // Keep the reviewer's worktree so the question can still be answered in T3.
+      return {
+        ok: false,
+        escalate: true,
+        failedCheck: `queue-review:${label}`,
+        reason: `Reviewer ${label} asked a question instead of giving a verdict${outcome.thread?.link ? `: ${outcome.thread.link}` : ""}`,
+      };
+    }
+    if (outcome.thread?.worktreePath) {
+      removeWorkspace({
+        repoRoot: store.repoRoot,
+        worktreePath: outcome.thread.worktreePath,
+        branch: outcome.thread.branch,
+      });
+    }
     if (outcome.spawnError || outcome.exitCode !== 0) {
       return {
         ok: false,
         failedCheck: `queue-review:${label}`,
         reason: outcome.spawnError
           ? `Reviewer ${label} failed to start: ${outcome.spawnError}`
-          : `Reviewer ${label} exited with code ${outcome.exitCode}`,
+          : `Reviewer ${label} exited with code ${outcome.exitCode}${outcome.thread?.error ? `: ${outcome.thread.error}` : ""}`,
       };
     }
 
@@ -442,6 +464,8 @@ export async function processPrSerial({
             tracker,
             reason: reviewResult.reason,
             failedCheck: reviewResult.failedCheck,
+            // A reviewer's question is no fault of the worker, so it costs no worker attempt.
+            allowRetry: !reviewResult.escalate,
           });
         }
         if (reviewResult.reviewedHeadSha) {
@@ -501,8 +525,8 @@ export async function processPrSerial({
   }
 }
 
-export async function handleFailure({ store, ticket, issue, config, tracker, reason, failedCheck }) {
-  const canRetry = ticket.attempt < ticket.maxRetries;
+export async function handleFailure({ store, ticket, issue, config, tracker, reason, failedCheck, allowRetry = true }) {
+  const canRetry = allowRetry && ticket.attempt < ticket.maxRetries;
   if (canRetry) {
     const updated = store.transitionTicket(ticket.id, "retrying", {
       pid: null,

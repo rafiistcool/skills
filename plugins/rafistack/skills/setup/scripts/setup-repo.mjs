@@ -21,6 +21,9 @@ import { fileURLToPath } from "node:url";
 export const VALID_PROVIDERS = new Set(["linear", "github", "local"]);
 export const VALID_MERGE_LEVELS = new Set(["A", "B", "C"]);
 export const VALID_HARNESSES = new Set(["antigravity", "claude", "codex"]);
+// `t3` runs queue workers and reviewers as T3 Code threads. It is no pstack runtime,
+// so it is valid only for the queue harness and the queue review gate.
+export const QUEUE_HARNESSES = new Set([...VALID_HARNESSES, "t3"]);
 export const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 export const VALID_REVIEW_MODES = new Set(["none", "single", "cross-provider", "panel"]);
 export const VALID_SESSION_HOOKS = new Set(["on", "off"]);
@@ -845,20 +848,22 @@ export function deepMerge(base, patch) {
   return out;
 }
 
-function validateModelTarget(target, path, errors, { requireHarness = false } = {}) {
+function validateModelTarget(target, path, errors, { requireHarness = false, harnesses = VALID_HARNESSES } = {}) {
   if (!isPlainObject(target)) {
     errors.push(`${path} must be an object`);
     return;
   }
   if (requireHarness) {
-    if (!VALID_HARNESSES.has(target.harness)) {
-      errors.push(`${path}.harness must be one of ${[...VALID_HARNESSES].join(", ")}`);
+    if (!harnesses.has(target.harness)) {
+      errors.push(`${path}.harness must be one of ${[...harnesses].join(", ")}`);
     }
-  } else if (target.harness !== undefined && target.harness !== "" && !VALID_HARNESSES.has(target.harness)) {
-    errors.push(`${path}.harness must be empty or one of ${[...VALID_HARNESSES].join(", ")}`);
+  } else if (target.harness !== undefined && target.harness !== "" && !harnesses.has(target.harness)) {
+    errors.push(`${path}.harness must be empty or one of ${[...harnesses].join(", ")}`);
   }
   if (target.model !== undefined && typeof target.model !== "string") {
     errors.push(`${path}.model must be a string`);
+  } else if (target.harness === "t3") {
+    validateT3Model(target.model, `${path}.model`, errors);
   }
   if (target.effort !== undefined && target.effort !== "" && !VALID_EFFORTS.has(target.effort)) {
     errors.push(`${path}.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
@@ -868,14 +873,22 @@ function validateModelTarget(target, path, errors, { requireHarness = false } = 
   }
 }
 
-function validateReviewerList(list, path, errors) {
+function validateReviewerList(list, path, errors, { harnesses = VALID_HARNESSES } = {}) {
   if (!Array.isArray(list)) {
     errors.push(`${path} must be an array`);
     return;
   }
   list.forEach((entry, idx) => {
-    validateModelTarget(entry, `${path}[${idx}]`, errors, { requireHarness: true });
+    validateModelTarget(entry, `${path}[${idx}]`, errors, { requireHarness: true, harnesses });
   });
+}
+
+function validateT3Model(model, path, errors) {
+  if (model === undefined || model === "") return;
+  const slash = model.indexOf("/");
+  if (slash <= 0 || slash === model.length - 1) {
+    errors.push(`${path} must be empty or <provider>/<model> for the t3 harness (e.g. claudeAgent/claude-opus-5-5)`);
+  }
 }
 
 function validateCiOnlyList(list, path, errors) {
@@ -935,11 +948,13 @@ export function validateToolkitConfig(config) {
     if (!VALID_MERGE_LEVELS.has(config.queue.defaultMergeLevel)) {
       errors.push(`queue.defaultMergeLevel must be one of ${[...VALID_MERGE_LEVELS].join(", ")}`);
     }
-    if (config.queue.harness !== "" && !VALID_HARNESSES.has(config.queue.harness)) {
-      errors.push(`queue.harness must be empty or one of ${[...VALID_HARNESSES].join(", ")}`);
+    if (config.queue.harness !== "" && !QUEUE_HARNESSES.has(config.queue.harness)) {
+      errors.push(`queue.harness must be empty or one of ${[...QUEUE_HARNESSES].join(", ")}`);
     }
     if (config.queue.model !== undefined && typeof config.queue.model !== "string") {
       errors.push("queue.model must be a string");
+    } else if (config.queue.harness === "t3") {
+      validateT3Model(config.queue.model, "queue.model", errors);
     }
     if (config.queue.effort !== undefined && config.queue.effort !== "" && !VALID_EFFORTS.has(config.queue.effort)) {
       errors.push(`queue.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
@@ -958,7 +973,9 @@ export function validateToolkitConfig(config) {
           errors.push(`queue.review.mode must be one of ${[...VALID_REVIEW_MODES].join(", ")}`);
         }
         if (config.queue.review.reviewers !== undefined) {
-          validateReviewerList(config.queue.review.reviewers, "queue.review.reviewers", errors);
+          validateReviewerList(config.queue.review.reviewers, "queue.review.reviewers", errors, {
+            harnesses: QUEUE_HARNESSES,
+          });
         }
       }
     }
@@ -1089,7 +1106,9 @@ export function validateGlobalConfig(config) {
             errors.push("reviews.queueGate.enabled must be a boolean");
           }
           if (config.reviews.queueGate.reviewers !== undefined) {
-            validateReviewerList(config.reviews.queueGate.reviewers, "reviews.queueGate.reviewers", errors);
+            validateReviewerList(config.reviews.queueGate.reviewers, "reviews.queueGate.reviewers", errors, {
+              harnesses: QUEUE_HARNESSES,
+            });
           }
         }
       }
@@ -1760,7 +1779,8 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
   if (!merged.queue.harness) {
     merged.queue.harness = resolvedGlobal.defaultHarness || "antigravity";
   }
-  if (!merged.queue.model && resolvedGlobal.defaultModel) {
+  // defaultModel names a model of a pstack runtime; an empty t3 model means the T3 project default.
+  if (!merged.queue.model && resolvedGlobal.defaultModel && merged.queue.harness !== "t3") {
     merged.queue.model = resolvedGlobal.defaultModel;
   }
   if (!merged.queue.effort && resolvedGlobal.defaultEffort) {

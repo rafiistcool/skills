@@ -5,9 +5,12 @@ import {
   buildWorkerPrompt,
   detectDefaultBranch,
   extractPrUrl,
+  findWorktreeForBranch,
   lookupPrByBranch,
   parsePrNumber,
   prepareWorktree,
+  readT3Thread,
+  removeWorktreeAndBranch,
   resolveBaseRef,
   resolveEffectiveBaseBranch,
   spawnWorkerProcess,
@@ -19,6 +22,7 @@ export function buildStatusReport({ store, config }) {
 
   const grouped = {
     running: [],
+    waiting: [],
     retrying: [],
     pr_open: [],
     ready_for_human: [],
@@ -54,6 +58,7 @@ export function buildStatusReport({ store, config }) {
     activeSpecs: [...activeSpecs],
     counts: {
       running: grouped.running.length,
+      waiting: grouped.waiting.length,
       retrying: grouped.retrying.length,
       prOpen: grouped.pr_open.length,
       readyForHuman: grouped.ready_for_human.length,
@@ -77,7 +82,7 @@ export function formatMorningBrief(report) {
     `rafistack queue (${report.repoRoot})`,
     `State: ${report.paused ? "PAUSED" : "ACTIVE"} | Base: ${report.baseBranch || "auto"} | Merge level: ${report.mergeLevel} | Worker: ${runtimeLabel} | Review gate: ${reviewLabel} | Limits: ${report.limits.maxConcurrentSpecs} spec(s), ${report.limits.maxConcurrentTickets} ticket(s)`,
     `Active specs: ${report.activeSpecs.length ? report.activeSpecs.join(", ") : "none"}`,
-    `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, running=${report.counts.running}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
+    `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
   ];
 
   if (report.tickets.merged.length) {
@@ -94,12 +99,21 @@ export function formatMorningBrief(report) {
     }
   }
 
+  if (report.tickets.waiting.length) {
+    lines.push("", "Waiting for your answer in T3 (the queue picks the result up once you answer):");
+    for (const t of report.tickets.waiting) {
+      lines.push(`- ${t.id}: ${t.title}`);
+      if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
+    }
+  }
+
   if (report.tickets.needs_human.length) {
     lines.push("", "Escalated (needs-human):");
     for (const t of report.tickets.needs_human) {
       const check = t.lastFailedCheck ? ` [${t.lastFailedCheck}]` : "";
       lines.push(`- ${t.id}: ${t.title}${check} - ${t.lastError || "see log"}`);
       if (t.prUrl) lines.push(`  PR: ${t.prUrl}`);
+      if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
       if (t.logPath) lines.push(`  Log: ${t.logPath}`);
     }
   }
@@ -109,6 +123,7 @@ export function formatMorningBrief(report) {
     lines.push("", "In flight:");
     for (const t of active) {
       lines.push(`- ${t.id} [${t.status}, attempt ${t.attempt}/${t.maxRetries}]: ${t.title}`);
+      if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
     }
   }
 
@@ -126,6 +141,7 @@ export async function runSingleWorker({
   deps = {},
 }) {
   const prep = deps.prepareWorktree || prepareWorktree;
+  const releaseBranch = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
   const spawnWorker = deps.spawnWorkerProcess || spawnWorkerProcess;
   const findPr = deps.lookupPrByBranch || lookupPrByBranch;
 
@@ -144,14 +160,21 @@ export async function runSingleWorker({
   const attempt = ticket.attempt + 1;
   const logPath = store.logPath(issue.id, attempt);
   const previousError = ticket.lastError;
+  // On the `t3` harness T3 creates the worktree, so the queue only frees the
+  // ticket branch and the previous attempt's worktree.
+  const usesT3 = config.queue.harness === "t3";
 
   try {
-    prep({
-      repoRoot: store.repoRoot,
-      worktreePath: ticket.worktreePath,
-      branch: ticket.branch,
-      baseRef,
-    });
+    if (usesT3) {
+      releaseBranch({ repoRoot: store.repoRoot, worktreePath: ticket.worktreePath, branch: ticket.branch });
+    } else {
+      prep({
+        repoRoot: store.repoRoot,
+        worktreePath: ticket.worktreePath,
+        branch: ticket.branch,
+        baseRef,
+      });
+    }
   } catch (error) {
     ticket = store.transitionTicket(ticket.id, "running", {
       attempt,
@@ -173,7 +196,7 @@ export async function runSingleWorker({
     issue,
     branch: ticket.branch,
     baseBranch,
-    worktreePath: ticket.worktreePath,
+    worktreePath: usesT3 ? null : ticket.worktreePath,
     config,
     attempt,
     previousError,
@@ -186,6 +209,10 @@ export async function runSingleWorker({
     prompt,
     worktreePath: ticket.worktreePath,
     logPath,
+    repoRoot: store.repoRoot,
+    baseRef,
+    branch: ticket.branch,
+    title: `${issue.id}: ${issue.title}`,
   });
 
   ticket = store.transitionTicket(ticket.id, "running", {
@@ -197,8 +224,30 @@ export async function runSingleWorker({
 
   const outcome = await proc.done;
   const logText = proc.readLog();
+  const thread = outcome.thread || null;
+
+  if (usesT3) {
+    // The merge gate rebases and pushes in this worktree, and the next attempt removes it.
+    const findWorktree = deps.findWorktreeForBranch || findWorktreeForBranch;
+    const worktreePath = thread?.worktreePath || findWorktree({ repoRoot: store.repoRoot, branch: ticket.branch });
+    ticket = store.transitionTicket(ticket.id, "running", {
+      threadId: thread?.id || null,
+      threadLink: thread?.link || null,
+      ...(worktreePath ? { worktreePath } : {}),
+    });
+  }
+
+  if (outcome.waitingForHuman) {
+    const waiting = store.transitionTicket(ticket.id, "waiting", {
+      pid: null,
+      lastError: `Worker thread is waiting for your answer${thread?.link ? `: ${thread.link}` : ""}`,
+      lastFailedCheck: "worker-waiting",
+    });
+    return { status: "waiting", ticket: waiting };
+  }
 
   if (outcome.spawnError || outcome.exitCode !== 0) {
+    const threadError = thread?.error ? `: ${thread.error}` : "";
     return await handleFailure({
       store,
       ticket: store.readTicket(ticket.id),
@@ -207,12 +256,18 @@ export async function runSingleWorker({
       tracker,
       reason: outcome.spawnError
         ? `Worker failed to start: ${outcome.spawnError}`
-        : `Worker exited with code ${outcome.exitCode}${outcome.signal ? ` (signal ${outcome.signal})` : ""}`,
+        : `Worker exited with code ${outcome.exitCode}${outcome.signal ? ` (signal ${outcome.signal})` : ""}${threadError}`,
       failedCheck: "worker-exit",
     });
   }
 
-  let prUrl = extractPrUrl(logText);
+  return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: logText, findPr });
+}
+
+/** Moves a finished worker's ticket to `pr_open`, or fails it when no PR exists. */
+async function recordWorkerReply({ store, ticketId, issue, config, tracker, replyText, findPr }) {
+  const ticket = store.readTicket(ticketId);
+  let prUrl = extractPrUrl(replyText);
   let prNumber = parsePrNumber(prUrl);
   let headSha = null;
 
@@ -232,7 +287,7 @@ export async function runSingleWorker({
       issue,
       config,
       tracker,
-      reason: "Worker exited 0 but no ready PR URL was found in output or on GitHub",
+      reason: "Worker finished but no ready PR URL was found in output or on GitHub",
       failedCheck: "pr-missing",
     });
   }
@@ -246,6 +301,41 @@ export async function runSingleWorker({
     lastFailedCheck: null,
   });
   return { status: "pr_open", ticket: updated };
+}
+
+/**
+ * Polls every `waiting` ticket's T3 thread. Once the human has answered and the
+ * thread has finished, its last reply is handled like a worker's final output.
+ */
+// Statuses in which a T3 thread may still finish. Anything else besides
+// `completed` (failed, stopped, missing) ends the attempt. A null status means
+// T3 could not be asked this cycle, so the queue checks again next cycle.
+const THREAD_STILL_OPEN = new Set(["waiting", "running"]);
+
+async function reconcileWaitingThreads({ store, issueById, config, tracker, deps }) {
+  const readThread = deps.readT3Thread || readT3Thread;
+  const findPr = deps.lookupPrByBranch || lookupPrByBranch;
+  const results = [];
+  for (const ticket of store.listTickets().filter((t) => t.status === "waiting")) {
+    const thread = readThread({ threadId: ticket.threadId, repoRoot: store.repoRoot });
+    const issue = issueById.get(ticket.id) || null;
+    if (thread.status === "completed") {
+      const res = await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: thread.reply, findPr });
+      results.push({ id: ticket.id, ...res });
+    } else if (thread.status && !THREAD_STILL_OPEN.has(thread.status)) {
+      const res = await handleFailure({
+        store,
+        ticket,
+        issue,
+        config,
+        tracker,
+        reason: `Worker thread ${thread.status} after waiting for an answer${ticket.threadLink ? `: ${ticket.threadLink}` : ""}`,
+        failedCheck: "worker-exit",
+      });
+      results.push({ id: ticket.id, ...res });
+    }
+  }
+  return results;
 }
 
 /**
@@ -268,6 +358,7 @@ export async function tickOnce({
   const meta = store.readMeta();
   const issues = await tracker.fetchIssues();
   const issueById = new Map(issues.map((i) => [i.id, i]));
+  const answered = dryRun ? [] : await reconcileWaitingThreads({ store, issueById, config, tracker, deps });
 
   const defaultBranch = resolveEffectiveBaseBranch(
     store.repoRoot,
@@ -312,6 +403,7 @@ export async function tickOnce({
       paused: Boolean(meta.paused),
       dryRun,
       recovered,
+      answered,
       frontier,
       workerResults: [],
       mergeResults,
@@ -358,6 +450,7 @@ export async function tickOnce({
     paused: false,
     dryRun: false,
     recovered,
+    answered,
     frontier,
     workerResults,
     mergeResults,

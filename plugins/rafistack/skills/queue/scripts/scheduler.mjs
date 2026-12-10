@@ -88,7 +88,7 @@ export function selectFrontier({
         skipped.push({ id: issue.id, reason: "queue-needs-human" });
         continue;
       }
-      if (existing.status === "running" || existing.status === "pr_open" || existing.status === "merging") {
+      if (IN_FLIGHT_STATUSES.has(existing.status) && existing.status !== "retrying") {
         skipped.push({ id: issue.id, reason: `in-flight-${existing.status}` });
         continue;
       }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +16,8 @@ import {
   buildWorkerPrompt,
   extractPrUrl,
   parseReviewVerdict,
+  parseT3Result,
+  removeWorktreeAndBranch,
   resolveEffectiveBaseBranch,
 } from "./worker.mjs";
 
@@ -523,4 +526,267 @@ test("buildWorkerPrompt asks for queue.prReference in the PR description", () =>
 
   const without = buildWorkerPrompt({ issue, branch: "rafistack/gel-227", worktreePath: "/tmp/wt", config: makeConfig(), attempt: 1 });
   assert.match(without, /referencing GEL-227\./);
+});
+
+test("buildRuntimeInvocation starts a t3 thread in its own worktree and parses the waited result", () => {
+  const { bin, args } = buildRuntimeInvocation({
+    harness: "t3",
+    model: "claudeAgent/claude-opus-5-5",
+    effort: "high",
+    prompt: "do it",
+    worktreePath: "/ignored",
+    repoRoot: "/repo",
+    baseRef: "origin/main",
+    branch: "rafistack/eng-1",
+    title: "ENG-1: Add thing",
+  });
+  assert.equal(bin, "t3");
+  assert.deepEqual(args.slice(0, 4), ["thread", "start", "/repo", "do it"]);
+  const flag = (name) => args[args.indexOf(name) + 1];
+  assert.equal(flag("--worktree"), "origin/main");
+  assert.equal(flag("--branch"), "rafistack/eng-1");
+  assert.equal(flag("--provider"), "claudeAgent");
+  assert.equal(flag("--model"), "claude-opus-5-5");
+  assert.equal(flag("--option"), "effort=high");
+  assert.ok(args.includes("--wait") && args.includes("--json"));
+
+  const codex = buildRuntimeInvocation({ harness: "t3", model: "codex/gpt-6.2-sol", effort: "xhigh", prompt: "p", repoRoot: "/r", baseRef: "main" });
+  assert.ok(codex.args.includes("reasoningEffort=xhigh"));
+  assert.ok(!codex.args.includes("--branch"));
+
+  const projectDefault = buildRuntimeInvocation({ harness: "t3", effort: "high", prompt: "p", repoRoot: "/r", baseRef: "main" });
+  assert.ok(!projectDefault.args.includes("--provider") && !projectDefault.args.includes("--option"));
+
+  assert.throws(() => buildRuntimeInvocation({ harness: "t3", model: "opus", prompt: "p", repoRoot: "/r", baseRef: "main" }), /<provider>\/<model>/);
+
+  const log = 'Thread x stopped\n{"threadId":"mcp:1","status":"completed","reply":"done\\nPR_URL=https://github.com/a/b/pull/9","error":null}\n';
+  const result = parseT3Result(log);
+  assert.equal(result.threadId, "mcp:1");
+  assert.equal(extractPrUrl(result.reply), "https://github.com/a/b/pull/9");
+  assert.equal(parseT3Result("no json here"), null);
+});
+
+test("tickOnce on the t3 harness lets T3 own the worktree and picks up a waiting thread once it is answered", async () => {
+  const dir = makeTempDir("rafistack-q-t3-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({
+      queue: { maxConcurrentSpecs: 1, maxConcurrentTickets: 5, defaultMergeLevel: "A", harness: "t3" },
+    });
+    const issues = [
+      { id: "ENG-1", specId: "SPEC-1", title: "Works", labels: ["ready-for-agent"], blockedBy: [], priority: 1, createdAt: "2026-01-01" },
+      { id: "ENG-2", specId: "SPEC-1", title: "Asks a question", labels: ["ready-for-agent"], blockedBy: [], priority: 2, createdAt: "2026-01-02" },
+    ];
+    const escalated = [];
+    const tracker = {
+      async fetchIssues() {
+        return issues;
+      },
+      async markMerged() {},
+      async markNeedsHuman(issue, info) {
+        escalated.push({ id: issue.id, ...info });
+      },
+    };
+    const released = [];
+    const spawned = [];
+    const threadStates = new Map();
+    const deps = {
+      detectDefaultBranch: () => "main",
+      resolveBaseRef: () => "origin/main",
+      prepareWorktree: () => {
+        throw new Error("the t3 harness must not prepare a queue worktree");
+      },
+      removeWorktreeAndBranch: (args) => released.push(args),
+      lookupPrByBranch: () => null,
+      readT3Thread: ({ threadId }) => threadStates.get(threadId) || { status: null, reply: "" },
+      fetchPrStatus: ({ prRef }) => ({
+        number: Number(prRef),
+        url: `https://github.com/acme/repo/pull/${prRef}`,
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: "APPROVED",
+        headRefOid: "sha-5",
+        statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+      }),
+      spawnWorkerProcess: (args) => {
+        spawned.push(args);
+        const id = /Deliver ticket (ENG-\d+):/.exec(args.prompt)[1];
+        const waiting = id === "ENG-2";
+        const thread = {
+          id: `mcp:${id}`,
+          link: `https://app.t3.codes/threads/p/mcp%3A${id}`,
+          worktreePath: `/t3/worktrees/${id}`,
+          branch: args.branch,
+          status: waiting ? "waiting" : "completed",
+          error: null,
+        };
+        return {
+          pid: 4321,
+          done: Promise.resolve({ exitCode: waiting ? 2 : 0, signal: null, spawnError: null, waitingForHuman: waiting, thread }),
+          readLog: () => (waiting ? "Which API should I use?" : "PR_URL=https://github.com/acme/repo/pull/5"),
+        };
+      },
+    };
+
+    await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+
+    const ok = store.readTicket("ENG-1");
+    assert.equal(ok.status, "ready_for_human");
+    assert.equal(ok.worktreePath, "/t3/worktrees/ENG-1");
+    assert.equal(ok.threadLink, "https://app.t3.codes/threads/p/mcp%3AENG-1");
+    assert.deepEqual(
+      released.map((r) => r.branch).sort(),
+      [ok.branch, store.readTicket("ENG-2").branch].sort(),
+    );
+    const eng1Spawn = spawned.find((s) => s.title.startsWith("ENG-1"));
+    assert.equal(eng1Spawn.repoRoot, store.repoRoot);
+    assert.equal(eng1Spawn.baseRef, "origin/main");
+    assert.doesNotMatch(eng1Spawn.prompt, /isolated worktree: /);
+
+    const waiting = store.readTicket("ENG-2");
+    assert.equal(waiting.status, "waiting");
+    assert.equal(waiting.lastFailedCheck, "worker-waiting");
+    assert.match(waiting.lastError, /waiting for your answer: https:\/\/app\.t3\.codes/);
+    assert.equal(escalated.length, 0);
+
+    const brief = formatMorningBrief(buildStatusReport({ store, config }));
+    assert.match(brief, /Waiting for your answer in T3/);
+    assert.match(brief, /T3 thread: https:\/\/app\.t3\.codes\/threads\/p\/mcp%3AENG-2/);
+
+    // While the thread still waits, the next cycle neither restarts nor escalates it.
+    const spawnsBefore = spawned.length;
+    threadStates.set("mcp:ENG-2", { status: "waiting", reply: "" });
+    await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+    assert.equal(store.readTicket("ENG-2").status, "waiting");
+    assert.equal(spawned.length, spawnsBefore);
+
+    // After the human answers, the finished thread's PR is adopted without a new worker.
+    threadStates.set("mcp:ENG-2", { status: "completed", reply: "Done.\nPR_URL=https://github.com/acme/repo/pull/6" });
+    await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+    const answered = store.readTicket("ENG-2");
+    assert.equal(answered.status, "ready_for_human");
+    assert.equal(answered.prNumber, 6);
+    assert.equal(answered.attempt, 1);
+    assert.equal(spawned.length, spawnsBefore);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("removeWorktreeAndBranch frees a ticket branch even when the ticket lost track of its worktree", () => {
+  const dir = makeTempDir("rafistack-q-wt-");
+  try {
+    const repo = join(dir, "repo");
+    const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe", encoding: "utf8" });
+    mkdirSync(repo);
+    git("init", "-q", "-b", "main");
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
+    const orphan = join(dir, "t3-worktree");
+    git("worktree", "add", "-q", "-b", "rafistack/eng-7", orphan, "main");
+
+    // The ticket still points at the queue's default path, as after a crash mid-run.
+    removeWorktreeAndBranch({ repoRoot: repo, worktreePath: join(dir, "queue-default"), branch: "rafistack/eng-7" });
+
+    assert.equal(existsSync(orphan), false);
+    assert.equal(git("branch", "--list", "rafistack/eng-7").trim(), "");
+    assert.equal(git("branch", "--show-current").trim(), "main");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a waiting ticket whose T3 thread is gone fails instead of holding its slot forever", async () => {
+  const dir = makeTempDir("rafistack-q-t3-missing-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-8", specId: "SPEC-1", title: "Gone", maxRetries: 2 });
+    store.transitionTicket("ENG-8", "running", { attempt: 1 });
+    store.transitionTicket("ENG-8", "waiting", { threadId: "mcp:gone", lastFailedCheck: "worker-waiting" });
+    const config = makeConfig({ queue: { harness: "t3", defaultMergeLevel: "A" } });
+    const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+
+    await tickOnce({
+      store,
+      tracker,
+      config,
+      deps: {
+        detectDefaultBranch: () => "main",
+        resolveBaseRef: () => "origin/main",
+        readT3Thread: () => ({ status: null, reply: "" }),
+      },
+    });
+    assert.equal(store.readTicket("ENG-8").status, "waiting", "an unreachable T3 server is retried next cycle");
+
+    await tickOnce({
+      store,
+      tracker,
+      config,
+      deps: {
+        detectDefaultBranch: () => "main",
+        resolveBaseRef: () => "origin/main",
+        readT3Thread: () => ({ status: "missing", reply: "" }),
+      },
+    });
+    const ticket = store.readTicket("ENG-8");
+    assert.equal(ticket.status, "retrying");
+    assert.equal(ticket.lastFailedCheck, "worker-exit");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a t3 reviewer that asks a question escalates the PR without spending a worker attempt", async () => {
+  const dir = makeTempDir("rafistack-q-t3-review-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-9", specId: "SPEC-1", title: "Reviewed", maxRetries: 2 });
+    store.transitionTicket("ENG-9", "running", { attempt: 1 });
+    const ticket = store.transitionTicket("ENG-9", "pr_open", { prUrl: "https://github.com/acme/repo/pull/9", prNumber: 9 });
+    const config = makeConfig({
+      queue: { harness: "t3", defaultMergeLevel: "B", review: { mode: "single", reviewers: [{ harness: "t3", model: "" }] } },
+    });
+    const removed = [];
+    const escalated = [];
+    const result = await processPrSerial({
+      store,
+      ticket,
+      issue: { id: "ENG-9", title: "Reviewed" },
+      config,
+      baseRef: "origin/main",
+      tracker: { markNeedsHuman: async (issue) => escalated.push(issue.id) },
+      deps: {
+        fetchPrStatus: () => ({
+          number: 9,
+          url: ticket.prUrl,
+          state: "OPEN",
+          isDraft: false,
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          reviewDecision: "APPROVED",
+          headRefOid: "sha-9",
+          statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+        }),
+        removeWorktreeAndBranch: (args) => removed.push(args),
+        spawnReviewerProcess: () => ({
+          pid: 1,
+          done: Promise.resolve({
+            exitCode: 2,
+            signal: null,
+            spawnError: null,
+            waitingForHuman: true,
+            thread: { id: "mcp:r", link: "https://app.t3.codes/threads/p/mcp%3Ar", worktreePath: "/t3/wt/r", branch: "t3/r" },
+          }),
+          readLog: () => "",
+        }),
+      },
+    });
+    assert.equal(result.status, "needs_human");
+    assert.match(store.readTicket("ENG-9").lastError, /asked a question/);
+    assert.deepEqual(escalated, ["ENG-9"]);
+    assert.deepEqual(removed, [], "the waiting reviewer keeps its worktree");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

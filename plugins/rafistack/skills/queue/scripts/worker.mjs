@@ -72,6 +72,46 @@ export function prepareWorktree({ repoRoot, worktreePath, branch, baseRef }) {
   return worktreePath;
 }
 
+/**
+ * Removes a worktree and its local branch. T3 refuses to create a worktree for
+ * a branch that already exists locally, so a retry on the `t3` harness frees
+ * the ticket branch first. Deleting it matches `worktree add -B`, which resets
+ * the branch to the base on every attempt.
+ */
+export function removeWorktreeAndBranch({ repoRoot, worktreePath, branch }) {
+  cleanupWorktree({ repoRoot, worktreePath });
+  if (!branch) return;
+  // After a crash the ticket may not know the T3 worktree that still holds the branch.
+  cleanupWorktree({ repoRoot, worktreePath: findWorktreeForBranch({ repoRoot, branch }) });
+  try {
+    execFileSync("git", ["-C", repoRoot, "branch", "-D", branch], { stdio: "ignore" });
+  } catch {
+    // The branch does not exist locally.
+  }
+}
+
+/** Path of the linked worktree that has `branch` checked out, or null. Never the main checkout. */
+export function findWorktreeForBranch({ repoRoot, branch }) {
+  let out;
+  try {
+    out = execFileSync("git", ["-C", repoRoot, "worktree", "list", "--porcelain"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return null;
+  }
+  const entries = out.split("\n\n").map((block) => {
+    const lines = block.split("\n");
+    return {
+      path: lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length) || null,
+      branch: lines.find((l) => l.startsWith("branch "))?.slice("branch ".length) || null,
+    };
+  });
+  const match = entries.slice(1).find((e) => e.branch === `refs/heads/${branch}`);
+  return match?.path || null;
+}
+
 export function cleanupWorktree({ repoRoot, worktreePath }) {
   if (!worktreePath || !existsSync(worktreePath)) return;
   try {
@@ -165,7 +205,9 @@ export function buildWorkerPrompt({ issue, branch, baseBranch = "", worktreePath
     ...retryBlock,
     "",
     "## Workspace and delivery contract (Merge Level A)",
-    `- Work directly inside this isolated worktree: ${worktreePath}`,
+    worktreePath
+      ? `- Work directly inside this isolated worktree: ${worktreePath}`
+      : "- Your working directory is an isolated worktree created for this ticket. Work there.",
     `- You are already on branch \`${branch}\`. Do not create nested git worktrees.`,
     "- Do not ask questions. Make reversible decisions and document tradeoffs in the PR body.",
     formatVerificationBlock(config),
@@ -213,7 +255,31 @@ export function parseReviewVerdict(text) {
   return { verdict, summary: summary.slice(0, 800) };
 }
 
-export function buildRuntimeInvocation({ harness, model = "", effort = "", prompt, worktreePath }) {
+/**
+ * T3 needs a provider instance and a model together, so the `t3` harness takes
+ * `queue.model` as `<provider>/<model>` (for example `claudeAgent/claude-opus-5-5`).
+ * An empty model runs on the T3 project's default model.
+ */
+export function parseT3Model(model) {
+  if (!model) return null;
+  const slash = model.indexOf("/");
+  if (slash <= 0 || slash === model.length - 1) {
+    throw new Error(`t3 harness needs the model as <provider>/<model>, e.g. claudeAgent/claude-opus-5-5 (got "${model}")`);
+  }
+  return { provider: model.slice(0, slash), model: model.slice(slash + 1) };
+}
+
+export function buildRuntimeInvocation({
+  harness,
+  model = "",
+  effort = "",
+  prompt,
+  worktreePath,
+  repoRoot = "",
+  baseRef = "",
+  branch = "",
+  title = "",
+}) {
   const trimmedModel = typeof model === "string" ? model.trim() : "";
   const trimmedEffort = typeof effort === "string" ? effort.trim() : "";
 
@@ -236,6 +302,23 @@ export function buildRuntimeInvocation({ harness, model = "", effort = "", promp
       if (trimmedEffort) args.push("-c", `model_reasoning_effort=${trimmedEffort}`);
       args.push(prompt);
       return { bin: "codex", args };
+    }
+    case "t3": {
+      // T3 creates the worktree itself (`--worktree <base>`), so the thread
+      // shows up in the T3 sidebar bound to that checkout.
+      const args = ["thread", "start", repoRoot, prompt, "--worktree", baseRef];
+      if (title) args.push("--title", title);
+      if (branch) args.push("--branch", branch);
+      const t3Model = parseT3Model(trimmedModel);
+      if (t3Model) {
+        args.push("--provider", t3Model.provider, "--model", t3Model.model);
+        if (trimmedEffort) {
+          const optionId = t3Model.provider.toLowerCase().includes("codex") ? "reasoningEffort" : "effort";
+          args.push("--option", `${optionId}=${trimmedEffort}`);
+        }
+      }
+      args.push("--wait", "--json");
+      return { bin: "t3", args };
     }
     default:
       throw new Error(`Unsupported queue harness: ${harness}`);
@@ -271,12 +354,86 @@ export function lookupPrByBranch({ repoRoot, branch }) {
   return null;
 }
 
-export function spawnWorkerProcess({ harness, model = "", effort = "", prompt, worktreePath, logPath, env = process.env }) {
+/** The one-line JSON that `t3 thread start --wait --json` prints. */
+export function parseT3Result(text) {
+  for (const line of String(text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const value = JSON.parse(trimmed);
+      if (value && typeof value.threadId === "string") return value;
+    } catch {
+      // Not the result line.
+    }
+  }
+  return null;
+}
+
+/**
+ * Current state of a T3 thread, with its latest assistant message as `reply`.
+ * `status` is "missing" when T3 no longer knows the thread, and null when T3
+ * could not be asked (server down), so the caller tries again later.
+ */
+export function readT3Thread({ threadId, repoRoot }) {
+  if (!threadId) return { status: "missing", link: null, worktreePath: null, branch: null, reply: "" };
+  try {
+    const out = execFileSync("t3", ["thread", "show", threadId, "--json", "--messages", "1"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(out);
+    const thread = parsed.thread || {};
+    const lastAssistant = (parsed.messages || []).filter((m) => m.role === "assistant").at(-1);
+    return {
+      status: thread.status || null,
+      link: thread.link || null,
+      worktreePath: thread.worktreePath || null,
+      branch: thread.branch || null,
+      reply: lastAssistant?.text || "",
+    };
+  } catch (error) {
+    const missing = /no longer available|not found/i.test(String(error.stderr || ""));
+    return { status: missing ? "missing" : null, link: null, worktreePath: null, branch: null, reply: "" };
+  }
+}
+
+/**
+ * Starts a worker or reviewer and resolves `done` when it exits. On the `t3`
+ * harness the outcome also carries `thread` ({ id, link, worktreePath, branch,
+ * status, error }) and `waitingForHuman` (exit code 2: the thread asked a
+ * question), and `readLog` returns the agent's final reply.
+ */
+export function spawnWorkerProcess({
+  harness,
+  model = "",
+  effort = "",
+  prompt,
+  worktreePath,
+  logPath,
+  repoRoot = "",
+  baseRef = "",
+  branch = "",
+  title = "",
+  env = process.env,
+}) {
   mkdirSync(dirname(logPath), { recursive: true });
-  const { bin, args } = buildRuntimeInvocation({ harness, model, effort, prompt, worktreePath });
+  let invocation;
+  try {
+    invocation = buildRuntimeInvocation({ harness, model, effort, prompt, worktreePath, repoRoot, baseRef, branch, title });
+  } catch (error) {
+    return {
+      pid: null,
+      done: Promise.resolve({ exitCode: 1, signal: null, spawnError: error.message }),
+      readLog: () => "",
+    };
+  }
+  const { bin, args } = invocation;
+  const isT3 = harness === "t3";
+  const readRawLog = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
   const logFd = openSync(logPath, "w");
   const child = spawn(bin, args, {
-    cwd: worktreePath,
+    cwd: isT3 ? repoRoot : worktreePath,
     env,
     stdio: ["ignore", logFd, logFd],
   });
@@ -288,13 +445,36 @@ export function spawnWorkerProcess({ harness, model = "", effort = "", prompt, w
     });
     child.once("exit", (code, signal) => {
       closeSync(logFd);
-      resolveDone({ exitCode: code ?? 1, signal: signal ?? null, spawnError: null });
+      const outcome = { exitCode: code ?? 1, signal: signal ?? null, spawnError: null };
+      if (isT3) {
+        const result = parseT3Result(readRawLog());
+        outcome.waitingForHuman = outcome.exitCode === 2 && result?.status === "waiting";
+        if (result) {
+          const { link, worktreePath, branch } = readT3Thread({ threadId: result.threadId, repoRoot });
+          outcome.thread = {
+            id: result.threadId,
+            status: result.status || null,
+            error: result.error || null,
+            link,
+            worktreePath,
+            branch,
+          };
+        } else {
+          outcome.thread = null;
+        }
+      }
+      resolveDone(outcome);
     });
   });
 
   return {
     pid: child.pid,
     done,
-    readLog: () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : ""),
+    readLog: () => {
+      const raw = readRawLog();
+      if (!isT3) return raw;
+      const result = parseT3Result(raw);
+      return typeof result?.reply === "string" ? result.reply : raw;
+    },
   };
 }

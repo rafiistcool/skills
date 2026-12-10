@@ -232,6 +232,47 @@ test("validateToolkitConfig checks queue.branch and queue.prReference", () => {
   }
 });
 
+test("the t3 harness is valid for the queue and its review gate only, with a <provider>/<model> model", () => {
+  const valid = structuredClone(DEFAULT_TOOLKIT);
+  valid.queue.harness = "t3";
+  valid.queue.model = "claudeAgent/claude-opus-5-5";
+  valid.queue.review = { mode: "single", reviewers: [{ harness: "t3", model: "", effort: "high" }] };
+  assert.deepEqual(validateToolkitConfig(valid), []);
+
+  const badModel = structuredClone(valid);
+  badModel.queue.model = "opus";
+  assert.ok(validateToolkitConfig(badModel).some((e) => e.startsWith("queue.model")));
+
+  const globalErrors = validateGlobalConfig({
+    roles: { feature: { harness: "t3", model: "claudeAgent/claude-opus-5-5" } },
+    reviews: { queueGate: { reviewers: [{ harness: "t3", model: "claudeAgent/claude-opus-5-5" }] } },
+  });
+  assert.ok(globalErrors.some((e) => e.startsWith("roles.feature.harness")), globalErrors.join("; "));
+  assert.ok(!globalErrors.some((e) => e.startsWith("reviews.queueGate")), globalErrors.join("; "));
+});
+
+test("resolveEffectiveConfig leaves an empty t3 model empty instead of applying the global defaultModel", () => {
+  const dir = makeTempDir("rafistack-setup-t3-");
+  const fakeHome = makeTempDir("rafistack-setup-t3-home-");
+  try {
+    initGitRepo(dir);
+    mkdirSync(join(fakeHome, ".config", "rafistack"), { recursive: true });
+    writeFileSync(
+      join(fakeHome, ".config", "rafistack", "config.json"),
+      JSON.stringify({ defaultHarness: "claude", defaultModel: "opus", defaultEffort: "high" }),
+    );
+    applyToolkit(dir, { tracker: { team: "CORE" } }, { home: fakeHome, env: {} });
+    writeFileSync(join(dir, ".agents", "toolkit.local.json"), JSON.stringify({ queue: { harness: "t3" } }));
+
+    const eff = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
+    assert.equal(eff.config.queue.harness, "t3");
+    assert.equal(eff.config.queue.model, "");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
 test("detectRepo discovers polyglot monorepo subpackages and workspace containers", () => {
   const dir = makeTempDir("rafistack-setup-mono-");
   const fakeHome = makeTempDir("rafistack-setup-home-");

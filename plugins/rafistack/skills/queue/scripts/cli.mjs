@@ -4,13 +4,14 @@ import { fileURLToPath } from "node:url";
 
 import {
   resolveEffectiveConfig,
+  QUEUE_HARNESSES,
   VALID_EFFORTS,
-  VALID_HARNESSES,
   VALID_MERGE_LEVELS,
 } from "../../setup/scripts/setup-repo.mjs";
 import { buildStatusReport, formatMorningBrief, tickOnce } from "./runner.mjs";
 import { QueueStore, resolveQueueStateDir } from "./state.mjs";
 import { createTracker } from "./tracker.mjs";
+import { parseT3Model } from "./worker.mjs";
 
 const USAGE = `Usage: rafistack-queue <command> [options]
 
@@ -31,11 +32,12 @@ Options:
   --merge-level <A|B|C>  Override configured defaultMergeLevel for this run
   --max-specs <n>        Override configured maxConcurrentSpecs for this run
   --max-tickets <n>      Override configured maxConcurrentTickets for this run
-  --harness <name>         Override configured worker harness (antigravity|claude|codex)
-  --model <name>           Override worker model for this run (e.g. opus, fable, gemini-4-neon)
+  --harness <name>         Override configured worker harness (antigravity|claude|codex|t3)
+  --model <name>           Override worker model for this run (e.g. opus, fable, gemini-4-neon;
+                           for t3: <provider>/<model>, e.g. claudeAgent/claude-opus-5-5)
   --effort <level>         Override worker effort (low|medium|high|xhigh|max)
   --base-branch <branch>   Override target integration branch (e.g. v0.17)
-  --review-harness <name>  Override PR review gate harness (antigravity|claude|codex|none)
+  --review-harness <name>  Override PR review gate harness (antigravity|claude|codex|t3|none)
   --review-model <name>    Override PR review gate model for this run
   --retry <id>             Requeue a needs_human ticket when resuming
   --dry-run              Show planned actions without launching workers or merging
@@ -115,8 +117,13 @@ function applyCliOverrides(config, opts) {
     next.queue.maxConcurrentTickets = opts.maxTickets;
   }
   if (opts.harness) {
-    if (!VALID_HARNESSES.has(opts.harness)) {
-      throw new Error(`Invalid --harness "${opts.harness}" (expected antigravity, claude, or codex)`);
+    if (!QUEUE_HARNESSES.has(opts.harness)) {
+      throw new Error(`Invalid --harness "${opts.harness}" (expected antigravity, claude, codex, or t3)`);
+    }
+    // A model configured for another harness means nothing to T3, so switching to t3
+    // without --model runs on the T3 project's default model.
+    if (opts.harness === "t3" && next.queue.harness !== "t3" && opts.model === null) {
+      next.queue.model = "";
     }
     next.queue.harness = opts.harness;
   }
@@ -136,8 +143,8 @@ function applyCliOverrides(config, opts) {
     if (opts.reviewHarness === "none") {
       next.queue.review = { mode: "none", reviewers: [] };
     } else {
-      if (!VALID_HARNESSES.has(opts.reviewHarness)) {
-        throw new Error(`Invalid --review-harness "${opts.reviewHarness}" (expected antigravity, claude, codex, or none)`);
+      if (!QUEUE_HARNESSES.has(opts.reviewHarness)) {
+        throw new Error(`Invalid --review-harness "${opts.reviewHarness}" (expected antigravity, claude, codex, t3, or none)`);
       }
       next.queue.review = {
         mode: opts.reviewHarness === next.queue.harness ? "single" : "cross-provider",
@@ -155,6 +162,10 @@ function applyCliOverrides(config, opts) {
       ...r,
       model: String(opts.reviewModel).trim(),
     }));
+  }
+  // Flags skip /setup's validation, so check the t3 model format before any worker starts.
+  for (const target of [next.queue, ...(next.queue.review?.reviewers || [])]) {
+    if (target.harness === "t3") parseT3Model(String(target.model || "").trim());
   }
   return next;
 }
@@ -272,6 +283,7 @@ export async function main(argv) {
       const hasWork =
         result.frontier.selected.length > 0 ||
         report.counts.running > 0 ||
+        report.counts.waiting > 0 ||
         report.counts.prOpen > 0 ||
         report.counts.retrying > 0 ||
         report.counts.merging > 0;

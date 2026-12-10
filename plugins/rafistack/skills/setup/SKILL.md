@@ -63,6 +63,7 @@ Ask the user for their full model and review setup. Pre-fill from `globalConfig`
 2. **Default worker provider, model, and effort:**
    - Which installed harness (`installedHarnesses`) should run by default (`claude`, `antigravity`, or `codex`)?
    - Default model and reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, or runtime default), reminding the user that they can still override any queue run via `--harness`, `--model`, and `--effort` or switch freely per T3 Code thread.
+   - When the user works in T3 Code and wants queue workers in the T3 sidebar, offer `queue.harness: "t3"` in `.agents/toolkit.local.json` with `queue.model` as `<provider>/<model>` (for example `claudeAgent/claude-opus-5-5`) or empty for the T3 project default. `t3` is valid only for the queue and its review gate, never for `defaultHarness` or `roles`.
 3. **Per-role model assignments (`roles`):** start from `pstackDefaults` when `globalConfig.roles` has no saved values yet (mapped onto installed providers only), and ask which provider, model, and effort to use for each work class:
    - `feature` (standard feature and refactoring work, defaulting to the worker tier such as `sonnet`)
    - `bugFix` (debugging and root-cause fixes, defaulting to the flagship tier such as `opus`)
