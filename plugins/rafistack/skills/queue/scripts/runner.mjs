@@ -1,6 +1,6 @@
 import { handleFailure, processPrSerial } from "./merger.mjs";
 import { selectFrontier } from "./scheduler.mjs";
-import { IN_FLIGHT_STATUSES } from "./state.mjs";
+import { IN_FLIGHT_STATUSES, ticketBranchName } from "./state.mjs";
 import {
   buildWorkerPrompt,
   detectDefaultBranch,
@@ -137,6 +137,7 @@ export async function runSingleWorker({
       title: issue.title,
       url: issue.url,
       maxRetries,
+      branch: ticketBranchName(issue, config?.queue?.branch),
     });
   }
 

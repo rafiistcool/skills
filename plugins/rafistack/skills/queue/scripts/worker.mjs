@@ -143,9 +143,12 @@ export function buildWorkerPrompt({ issue, branch, baseBranch = "", worktreePath
     : [];
 
   const targetBase = baseBranch || config?.queue?.baseBranch || "";
+  const prReference = config?.queue?.prReference
+    ? `whose description contains the line \`${config.queue.prReference.replaceAll("{id}", issue.id)}\``
+    : `referencing ${issue.id}`;
   const prInstruction = targetBase
-    ? `- Push \`${branch}\` and open one ready-for-review pull request (never draft) targeting \`${targetBase}\` referencing ${issue.id}.`
-    : `- Push \`${branch}\` and open one ready-for-review pull request (never draft) referencing ${issue.id}.`;
+    ? `- Push \`${branch}\` and open one ready-for-review pull request (never draft) targeting \`${targetBase}\` ${prReference}.`
+    : `- Push \`${branch}\` and open one ready-for-review pull request (never draft) ${prReference}.`;
 
   return [
     `Read ${potetoModeDir}/worker.md before anything else.`,

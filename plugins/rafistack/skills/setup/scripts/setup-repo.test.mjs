@@ -28,6 +28,7 @@ import {
   resolveEffectiveConfig,
   syncPstackSheets,
   validateGlobalConfig,
+  DEFAULT_TOOLKIT,
   validateToolkitConfig,
 } from "./setup-repo.mjs";
 
@@ -214,6 +215,21 @@ test("validateToolkitConfig rejects invalid merge level, harness, provider, and 
     checks: { languageChecks: [""] },
   });
   assert.ok(errors.length >= 12, `expected >= 12 validation errors, got ${errors.length}: ${errors.join("; ")}`);
+});
+
+test("validateToolkitConfig checks queue.branch and queue.prReference", () => {
+  const valid = structuredClone(DEFAULT_TOOLKIT);
+  valid.queue.branch = { template: "{type}/{id}-{slug}", types: { Bug: "fix" }, defaultType: "feature" };
+  valid.queue.prReference = "Fixes {id}";
+  assert.deepEqual(validateToolkitConfig(valid), []);
+
+  const invalid = structuredClone(DEFAULT_TOOLKIT);
+  invalid.queue.branch = { template: "{type}/{slug}", types: { Bug: "Fix It" }, defaultType: "" };
+  invalid.queue.prReference = 7;
+  const errors = validateToolkitConfig(invalid);
+  for (const field of ["queue.branch.template", "queue.branch.types.Bug", "queue.branch.defaultType", "queue.prReference"]) {
+    assert.ok(errors.some((e) => e.startsWith(field)), `expected an error for ${field}: ${errors.join("; ")}`);
+  }
 });
 
 test("detectRepo discovers polyglot monorepo subpackages and workspace containers", () => {

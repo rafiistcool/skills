@@ -39,17 +39,18 @@ Present a compact summary of what `detect` found, then walk through both **proje
 
 1. **Issue tracker:** provider (`linear` default, `github`, or `local`), team key (required for `linear`), and triage labels (`ready-for-agent`, `needs-human`).
 2. **Base branch (`queue.baseBranch`):** confirm the integration branch for worktrees, PRs, and rebases. Leave `""` to auto-detect `origin/HEAD`, or set explicitly (for example `"v0.17"`) when active development targets a release or dev branch instead of `main`.
-3. **Queue limits & merge level:**
+3. **Branch names and PR reference (`queue.branch`, `queue.prReference`):** read the repository's branch and PR rules (AGENTS.md, CONTRIBUTING, CI checks on head refs) and match them. `queue.branch.template` takes `{type}`, `{id}` (lowercased ticket id) and `{slug}` (title words, at most 40 characters); the default `rafistack/{id}` fits repos without rules. `queue.branch.types` maps tracker labels to `{type}` in order, the first label the ticket carries wins, else `defaultType`. `queue.prReference` (for example `"Fixes {id}"`) is a line the worker must put in the PR description; leave `""` when nothing is required.
+4. **Queue limits & merge level:**
    - `queue.maxConcurrentSpecs` (default `1`) and `queue.maxConcurrentTickets` (default `5`). Always show these defaults and let the user keep `1 / 5` or customize them.
    - `queue.defaultMergeLevel` (`B` default: auto-merge after green CI + review gate + clean rebase; `A`: ready PR, manual merge; `C`: auto-merge after basic checks without review gate).
-4. **Verification commands (single-repo vs. monorepo):**
+5. **Verification commands (single-repo vs. monorepo):**
    - Local workstations are typically faster than CI and free, so keep every locally runnable check — including slower checks like `cargo clippy`, full test suites, builds, or local Docker-backed tests when available — in local verification to catch failures before CI. Reserve `ciOnly` strictly for checks that genuinely cannot run locally (missing secrets, CI-only hardware, or unavailable external services); record per-machine differences in `.agents/toolkit.local.json`.
    - **Single-package repo:** confirm `commands` (`lint`, `typecheck`, `testFast`, `test`, `build`), `commands.ciOnly` (environment-impossible locally only), and `checks.languageChecks`.
    - **Monorepo (`detectedPackages` non-empty):** configure `packages.<name>` for each subfolder (`path`, `commands`, `languageChecks`). Ask for each subfolder:
      - Which commands run locally (including slow clippy/build/test checks) vs. are genuinely impossible locally and belong in `ciOnly` (e.g. backend integration tests needing services unavailable on this machine)?
      - Should any subfolder be marked with `skip: "<reason>"` (e.g. a desktop package needing prebuilt native libraries)?
      - Avoid duplicating `testFast` and `test` inside a single root `&&` command when `packages` can scope checks by changed path.
-5. **Repo-level provider policy:** keep `queue.harness: ""` and `queue.model: ""` in `.agents/toolkit.json` by default so anyone working in the repo can switch freely between Antigravity (e.g. Neon), Claude Code (e.g. Opus/Fable), and Codex. Set them in `.agents/toolkit.json` only if the user explicitly wants a team-wide default.
+6. **Repo-level provider policy:** keep `queue.harness: ""` and `queue.model: ""` in `.agents/toolkit.json` by default so anyone working in the repo can switch freely between Antigravity (e.g. Neon), Claude Code (e.g. Opus/Fable), and Codex. Set them in `.agents/toolkit.json` only if the user explicitly wants a team-wide default.
 
 ### B. Provider, model, and review setup (machine-local or repo-local)
 

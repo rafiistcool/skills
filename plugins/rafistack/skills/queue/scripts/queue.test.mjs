@@ -8,7 +8,7 @@ import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
 import { evaluateMergeGate, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, formatMorningBrief, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
-import { QueueStore } from "./state.mjs";
+import { QueueStore, ticketBranchName } from "./state.mjs";
 import { createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
 import {
   buildRuntimeInvocation,
@@ -480,4 +480,47 @@ test("runQueueReviewGate enforces cross-provider review verdict and caches appro
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ticketBranchName follows queue.branch and keeps rafistack/<id> without a template", () => {
+  const issue = {
+    id: "GEL-227",
+    title: "Uploads: give the real reason for refused files and limits, and show the daily upload quota",
+    labels: ["Improvement", "Web", "ready-for-agent"],
+  };
+  const branch = {
+    template: "{type}/{id}-{slug}",
+    types: { Bug: "fix", Betrieb: "chore", Feature: "feature", Improvement: "feature" },
+    defaultType: "feature",
+  };
+
+  assert.equal(ticketBranchName(issue, branch), "feature/gel-227-uploads-give-the-real-reason-for-refused");
+  assert.equal(ticketBranchName({ ...issue, labels: ["Bug", "Betrieb"] }, branch).split("/")[0], "fix");
+  assert.equal(ticketBranchName({ ...issue, labels: ["Betrieb", "Improvement"] }, branch).split("/")[0], "chore");
+  assert.equal(ticketBranchName({ ...issue, labels: [] }, branch).split("/")[0], "feature");
+  assert.equal(
+    ticketBranchName({ id: "GEL-9", title: "Größe: Ärger mit Übergängen", labels: [] }, branch),
+    "feature/gel-9-grosse-arger-mit-ubergangen",
+  );
+  assert.equal(ticketBranchName(issue, makeConfig().queue.branch), "rafistack/gel-227");
+  assert.equal(ticketBranchName(issue, undefined), "rafistack/gel-227");
+
+  const store = new QueueStore(makeTempDir("rafistack-branch-"), makeTempDir("rafistack-repo-"));
+  const created = store.createTicket({ id: issue.id, title: issue.title, branch: ticketBranchName(issue, branch) });
+  assert.equal(store.readTicket(issue.id).branch, created.branch);
+});
+
+test("buildWorkerPrompt asks for queue.prReference in the PR description", () => {
+  const issue = { id: "GEL-227", title: "Uploads", description: "Body" };
+  const withReference = buildWorkerPrompt({
+    issue,
+    branch: "feature/gel-227-uploads",
+    worktreePath: "/tmp/wt",
+    config: makeConfig({ queue: { baseBranch: "v0.17", prReference: "Fixes {id}" } }),
+    attempt: 1,
+  });
+  assert.match(withReference, /targeting `v0\.17` whose description contains the line `Fixes GEL-227`/);
+
+  const without = buildWorkerPrompt({ issue, branch: "rafistack/gel-227", worktreePath: "/tmp/wt", config: makeConfig(), attempt: 1 });
+  assert.match(without, /referencing GEL-227\./);
 });

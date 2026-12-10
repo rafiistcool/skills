@@ -102,6 +102,12 @@ export const DEFAULT_TOOLKIT = Object.freeze({
       mode: "none",
       reviewers: [],
     },
+    branch: {
+      template: "rafistack/{id}",
+      types: {},
+      defaultType: "feature",
+    },
+    prReference: "",
   },
   commands: {
     test: "",
@@ -143,6 +149,32 @@ const TOOLKIT_REL = ".agents/toolkit.json";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+function validateBranchConfig(branch, errors) {
+  if (!isPlainObject(branch)) {
+    errors.push("queue.branch must be an object");
+    return;
+  }
+  if (branch.template !== undefined) {
+    if (typeof branch.template !== "string" || !branch.template.includes("{id}")) {
+      errors.push("queue.branch.template must be a string containing {id}");
+    }
+  }
+  if (branch.types !== undefined) {
+    if (!isPlainObject(branch.types)) {
+      errors.push("queue.branch.types must map label names to branch types");
+    } else {
+      for (const [label, type] of Object.entries(branch.types)) {
+        if (typeof type !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(type)) {
+          errors.push(`queue.branch.types.${label} must be a lowercase branch type`);
+        }
+      }
+    }
+  }
+  if (branch.defaultType !== undefined && (typeof branch.defaultType !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(branch.defaultType))) {
+    errors.push("queue.branch.defaultType must be a lowercase branch type");
+  }
 }
 
 function isPlainObject(value) {
@@ -911,6 +943,12 @@ export function validateToolkitConfig(config) {
     }
     if (config.queue.effort !== undefined && config.queue.effort !== "" && !VALID_EFFORTS.has(config.queue.effort)) {
       errors.push(`queue.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
+    }
+    if (config.queue.branch !== undefined) {
+      validateBranchConfig(config.queue.branch, errors);
+    }
+    if (config.queue.prReference !== undefined && typeof config.queue.prReference !== "string") {
+      errors.push("queue.prReference must be a string");
     }
     if (config.queue.review !== undefined) {
       if (!isPlainObject(config.queue.review)) {

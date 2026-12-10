@@ -57,6 +57,40 @@ export function sanitizeId(raw) {
     .toLowerCase();
 }
 
+const SLUG_MAX_LENGTH = 40;
+
+function slugify(raw) {
+  const slug = String(raw || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replaceAll("ß", "ss")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (slug.length <= SLUG_MAX_LENGTH) return slug;
+  const cut = slug.slice(0, SLUG_MAX_LENGTH);
+  if (slug[SLUG_MAX_LENGTH] === "-") return cut;
+  const lastDash = cut.lastIndexOf("-");
+  return lastDash > 0 ? cut.slice(0, lastDash) : cut;
+}
+
+/**
+ * Branch name for a ticket from `queue.branch` in .agents/toolkit.json.
+ * `{id}` is the sanitized ticket id, `{slug}` the title in lowercase words,
+ * `{type}` the value of the first `types` entry whose label the issue carries
+ * (else `defaultType`). Without a template the branch is `rafistack/{id}`.
+ */
+export function ticketBranchName(issue, branchConfig = {}) {
+  const template = branchConfig.template || "rafistack/{id}";
+  const labels = new Set((issue.labels || []).map((l) => String(l)));
+  const typeEntry = Object.entries(branchConfig.types || {}).find(([label]) => labels.has(label));
+  const type = typeEntry ? typeEntry[1] : branchConfig.defaultType || "feature";
+  return template
+    .replaceAll("{type}", type)
+    .replaceAll("{id}", sanitizeId(issue.id))
+    .replaceAll("{slug}", slugify(issue.title) || "ticket");
+}
+
 export function resolveQueueStateDir(repoRoot, { home = homedir(), env = process.env, stateDir = null } = {}) {
   if (stateDir) return resolve(stateDir);
   const absRepo = resolve(repoRoot);
@@ -174,7 +208,7 @@ export class QueueStore {
     return next;
   }
 
-  createTicket({ id, specId, title, url = null, maxRetries = 2 }) {
+  createTicket({ id, specId, title, url = null, maxRetries = 2, branch = `rafistack/${sanitizeId(id)}` }) {
     const now = new Date().toISOString();
     return this.writeTicket({
       id,
@@ -184,7 +218,7 @@ export class QueueStore {
       status: "queued",
       attempt: 0,
       maxRetries,
-      branch: `rafistack/${sanitizeId(id)}`,
+      branch,
       worktreePath: this.worktreePath(id),
       pid: null,
       prUrl: null,
