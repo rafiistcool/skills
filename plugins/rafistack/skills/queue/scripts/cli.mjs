@@ -288,6 +288,7 @@ export async function main(argv) {
         report.counts.running > 0 ||
         report.counts.waiting > 0 ||
         report.counts.prOpen > 0 ||
+        report.counts.fixing > 0 ||
         report.counts.retrying > 0 ||
         report.counts.merging > 0;
       if (!hasWork && !report.paused) {
