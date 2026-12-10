@@ -172,6 +172,16 @@ function formatVerificationBlock(config) {
   return lines.join("\n");
 }
 
+// The queue reads a worker's result when its turn ends, so work left running
+// in the background after that is lost to it.
+const FOREGROUND_RULE =
+  "- Run every check and test in the foreground and wait for it. Do not end your turn while anything still runs in the background; push before you end it.";
+
+/** True when a worker reply carries the `PR_URL=` line the prompts ask for. */
+export function hasPrUrlTag(text) {
+  return /PR_URL=https?:\/\//.test(String(text || ""));
+}
+
 export function buildWorkerPrompt({ issue, branch, baseBranch = "", worktreePath, config, attempt, previousError }) {
   const retryBlock = previousError
     ? [
@@ -211,6 +221,7 @@ export function buildWorkerPrompt({ issue, branch, baseBranch = "", worktreePath
     `- You are already on branch \`${branch}\`. Do not create nested git worktrees.`,
     "- Do not ask questions. Make reversible decisions and document tradeoffs in the PR body.",
     formatVerificationBlock(config),
+    FOREGROUND_RULE,
     prInstruction,
     "- Do not merge the pull request. The queue runner handles serial merging.",
     "- End your final response with a line in the exact form: `PR_URL=<pull-request-url>`.",
@@ -254,6 +265,7 @@ export function buildReviewFixPrompt({ ticket, pr, findings, round, maxRounds })
     ...findings.flatMap((f) => [`### Reviewer ${f.label}`, f.details, ""]),
     "## What to do",
     `- Fix every finding in your worktree on branch \`${ticket.branch}\`, with a test where the finding is a bug, run the checks, and push to the same branch. Do not open a new pull request.`,
+    FOREGROUND_RULE,
     "- Verify each finding against the code first. When a finding is wrong, do not change the code for it. Say why in your reply and end it with the line `REVIEW_FIX=DECLINED`; a human then decides.",
     "- Do not merge the pull request. The reviewers who requested changes re-review the pushed head.",
     "- End your final response with a line in the exact form: `PR_URL=<pull-request-url>`.",

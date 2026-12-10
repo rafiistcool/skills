@@ -51,6 +51,7 @@ With `--harness t3` (or `queue.harness: "t3"` in `.agents/toolkit.local.json`), 
 
 - T3 creates the worker's worktree (under `~/.t3/worktrees/`) on the ticket branch. The queue records its path and the thread link on the ticket and runs the merge gate in that worktree.
 - `--model` takes `<provider>/<model>`, for example `claudeAgent/claude-opus-5-5`. Leave it empty to use the project's default model in T3. `--effort` applies only together with a model.
+- A worker reply without the `PR_URL=` line means the thread ended a turn mid-work, for example while tests still ran in the background. The ticket moves to `waiting` and the queue polls the thread until a reply carries `PR_URL=`. It never reviews or merges a branch the worker has not reported as pushed.
 - When a worker thread asks a question, the ticket moves to `waiting`. `brief` lists it with the thread link. Once the user answers in T3 and the thread finishes, the next cycle picks up the PR from the thread's reply. No new worker starts.
 - A `t3` reviewer (`--review-harness t3`) runs in its own T3 worktree branched from the ticket branch. The queue removes that worktree after reading the verdict.
 

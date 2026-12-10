@@ -6,6 +6,7 @@ import {
   buildWorkerPrompt,
   declinedReviewFix,
   detectDefaultBranch,
+  hasPrUrlTag,
   extractPrUrl,
   findWorktreeForBranch,
   lookupPrByBranch,
@@ -105,9 +106,10 @@ export function formatMorningBrief(report) {
   }
 
   if (report.tickets.waiting.length) {
-    lines.push("", "Waiting for your answer in T3 (the queue picks the result up once you answer):");
+    lines.push("", "Waiting on T3 threads (the queue picks the result up once the thread reports it):");
     for (const t of report.tickets.waiting) {
-      lines.push(`- ${t.id}: ${t.title}`);
+      const why = t.lastFailedCheck === "worker-unfinished" ? "still working, no PR_URL yet" : "waiting for your answer";
+      lines.push(`- ${t.id} [${why}]: ${t.title}`);
       if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
     }
   }
@@ -293,6 +295,17 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
       failedCheck: "review-fix-declined",
       allowRetry: false,
     });
+  }
+  // A T3 thread lives on after a turn. A reply without the PR_URL line means the
+  // worker ended a turn mid-work (for example while tests ran in the background),
+  // so the queue keeps polling the thread instead of judging an unpushed branch.
+  if (config.queue?.harness === "t3" && ticket.threadId && !hasPrUrlTag(replyText)) {
+    const waiting = store.transitionTicket(ticket.id, "waiting", {
+      pid: null,
+      lastError: `Worker thread ended a turn without PR_URL; polling it until it reports one${ticket.threadLink ? `: ${ticket.threadLink}` : ""}`,
+      lastFailedCheck: "worker-unfinished",
+    });
+    return { status: "waiting", ticket: waiting };
   }
   let prUrl = extractPrUrl(replyText);
   let prNumber = parsePrNumber(prUrl);

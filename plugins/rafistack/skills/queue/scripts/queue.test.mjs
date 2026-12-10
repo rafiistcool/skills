@@ -656,7 +656,8 @@ test("tickOnce on the t3 harness lets T3 own the worktree and picks up a waiting
     assert.equal(escalated.length, 0);
 
     const brief = formatMorningBrief(buildStatusReport({ store, config }));
-    assert.match(brief, /Waiting for your answer in T3/);
+    assert.match(brief, /Waiting on T3 threads/);
+    assert.match(brief, /ENG-2 \[waiting for your answer\]/);
     assert.match(brief, /T3 thread: https:\/\/app\.t3\.codes\/threads\/p\/mcp%3AENG-2/);
 
     // While the thread still waits, the next cycle neither restarts nor escalates it.
@@ -975,6 +976,55 @@ test("a fixing ticket whose queue process died keeps polling its worker thread",
 
     const send = buildRuntimeInvocation({ harness: "t3", prompt: "fix", repoRoot: "/r", threadId: "mcp:w" });
     assert.deepEqual(send, { bin: "t3", args: ["thread", "send", "mcp:w", "fix", "--wait", "--json"] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a t3 worker that ends a turn without PR_URL stays polled instead of sending an unpushed branch to review", async () => {
+  const dir = makeTempDir("rafistack-q-unfinished-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({
+      queue: { harness: "t3", defaultMergeLevel: "A", review: { mode: "single", reviewers: [{ harness: "t3", model: "" }] } },
+    });
+    store.createTicket({ id: "ENG-7", specId: null, title: "Unfinished", maxRetries: 2 });
+    store.transitionTicket("ENG-7", "running", { attempt: 1, threadId: "mcp:w7" });
+    store.transitionTicket("ENG-7", "pr_open", { prUrl: "https://github.com/acme/repo/pull/7", prNumber: 7 });
+    const fixing = store.transitionTicket("ENG-7", "fixing", { fixRound: 1, reviewFindings: [{ label: "t3", details: "- x" }] });
+    const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+    const deps = {
+      lookupPrByBranch: () => ({ url: "https://github.com/acme/repo/pull/7", number: 7, headRefOid: "old" }),
+      spawnWorkerProcess: (args) => {
+        assert.match(args.prompt, /Do not end your turn while anything still runs in the background/);
+        return {
+          pid: 3,
+          done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null }),
+          readLog: () => "The fix is committed locally. I'm waiting for the full test run before pushing.",
+        };
+      },
+    };
+
+    const res = await runReviewFix({ store, ticket: fixing, issue: null, config, tracker, deps });
+    assert.equal(res.status, "waiting");
+    assert.equal(store.readTicket("ENG-7").lastFailedCheck, "worker-unfinished");
+
+    // A later turn that still has no PR_URL keeps the ticket waiting.
+    const threadStates = new Map([["mcp:w7", { status: "completed", reply: "Tests are still running." }]]);
+    const tickDeps = {
+      ...deps,
+      detectDefaultBranch: () => "main",
+      resolveBaseRef: () => "origin/main",
+      readT3Thread: ({ threadId }) => threadStates.get(threadId),
+      fetchPrStatus: () => ({ number: 7, url: "https://github.com/acme/repo/pull/7", state: "OPEN", isDraft: false }),
+    };
+    await tickOnce({ store, tracker, config, deps: tickDeps });
+    assert.equal(store.readTicket("ENG-7").status, "waiting");
+
+    // Once the thread reports the pushed PR, the ticket goes back to the merge gate.
+    threadStates.set("mcp:w7", { status: "completed", reply: "Pushed.\nPR_URL=https://github.com/acme/repo/pull/7" });
+    await tickOnce({ store, tracker, config, deps: tickDeps });
+    assert.equal(store.readTicket("ENG-7").status, "ready_for_human");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
