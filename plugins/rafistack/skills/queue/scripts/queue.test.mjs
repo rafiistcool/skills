@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
 import { evaluateMergeGate, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
-import { buildStatusReport, formatMorningBrief, runReviewFix, tickOnce } from "./runner.mjs";
+import { buildStatusReport, createJobs, formatMorningBrief, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
 import { createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
@@ -1025,6 +1025,79 @@ test("a t3 worker that ends a turn without PR_URL stays polled instead of sendin
     threadStates.set("mcp:w7", { status: "completed", reply: "Pushed.\nPR_URL=https://github.com/acme/repo/pull/7" });
     await tickOnce({ store, tracker, config, deps: tickDeps });
     assert.equal(store.readTicket("ENG-7").status, "ready_for_human");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a start-loop cycle does not wait for a running worker, so another ticket's PR merges meanwhile", async () => {
+  const dir = makeTempDir("rafistack-q-detached-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({ queue: { harness: "t3", maxConcurrentSpecs: 3, maxConcurrentTickets: 5, defaultMergeLevel: "B" } });
+    store.createTicket({ id: "ENG-1", specId: null, title: "Done", maxRetries: 2 });
+    store.transitionTicket("ENG-1", "running", { attempt: 1, threadId: "mcp:1" });
+    store.transitionTicket("ENG-1", "pr_open", { prUrl: "https://github.com/acme/repo/pull/1", prNumber: 1 });
+    const issues = [
+      { id: "ENG-2", specId: null, title: "Slow", labels: ["ready-for-agent"], blockedBy: [], priority: 1, createdAt: "2026-01-01" },
+    ];
+    const merged = [];
+    let finishWorker;
+    const workerDone = new Promise((resolveDone) => {
+      finishWorker = resolveDone;
+    });
+    const spawned = [];
+    const deps = {
+      detectDefaultBranch: () => "main",
+      resolveBaseRef: () => "origin/main",
+      removeWorktreeAndBranch: () => {},
+      cleanupWorktree: () => {},
+      lookupPrByBranch: () => null,
+      fetchPrStatus: ({ prRef }) => ({
+        number: Number(prRef),
+        url: `https://github.com/acme/repo/pull/${prRef}`,
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: "",
+        headRefOid: `sha-${prRef}`,
+        statusCheckRollup: [{ name: "ci-ok", status: "COMPLETED", conclusion: "SUCCESS" }],
+      }),
+      mergePrByHead: ({ prNumber }) => merged.push(prNumber),
+      spawnWorkerProcess: (args) => {
+        spawned.push(args.title);
+        return {
+          pid: process.pid,
+          done: workerDone.then(() => ({ exitCode: 0, signal: null, spawnError: null, thread: { id: "mcp:2" } })),
+          readLog: () => "PR_URL=https://github.com/acme/repo/pull/2",
+        };
+      },
+    };
+    const tracker = { fetchIssues: async () => issues, markMerged: async () => {}, markNeedsHuman: async () => {} };
+    const jobs = createJobs();
+
+    const first = await tickOnce({ store, tracker, config, deps, jobs });
+    assert.deepEqual(first.dispatched.worker, ["ENG-2"]);
+    assert.deepEqual(first.dispatched.merge, ["ENG-1"]);
+    // Let the dispatched merge job finish while the worker keeps running.
+    await jobs.running.get("ENG-1");
+    assert.deepEqual(merged, [1]);
+    assert.equal(store.readTicket("ENG-2").status, "running");
+
+    // The next cycle neither restarts the running worker nor waits for it.
+    const second = await tickOnce({ store, tracker, config, deps, jobs });
+    assert.deepEqual(second.dispatched.worker, []);
+    assert.equal(spawned.length, 1);
+
+    finishWorker();
+    await settleJobs(jobs);
+    assert.equal(store.readTicket("ENG-2").status, "pr_open");
+    const third = await tickOnce({ store, tracker, config, deps, jobs });
+    assert.deepEqual(third.dispatched.merge, ["ENG-2"]);
+    await settleJobs(jobs);
+    assert.deepEqual(merged, [1, 2]);
+    assert.deepEqual(jobs.errors, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -435,6 +435,41 @@ async function reconcileWaitingThreads({ store, issueById, config, tracker, deps
 }
 
 /**
+ * Work a `queue start` loop has dispatched but not yet seen finish: workers,
+ * review fix rounds and merge gates, keyed by ticket id. Merge gates run one
+ * after another on `mergeChain`, so a cycle never waits for a slow worker or
+ * reviewer, and two merges never overlap.
+ */
+export function createJobs() {
+  return { running: new Map(), mergeChain: Promise.resolve(), errors: [] };
+}
+
+/** Waits for every dispatched job; the loop calls it before it exits. */
+export async function settleJobs(jobs) {
+  while (jobs.running.size > 0) {
+    await Promise.allSettled([...jobs.running.values()]);
+  }
+}
+
+function dispatch(jobs, id, run) {
+  const job = Promise.resolve()
+    .then(run)
+    .catch((error) => {
+      jobs.errors.push({ id, error: String(error?.stack || error) });
+    })
+    .finally(() => jobs.running.delete(id));
+  jobs.running.set(id, job);
+  return job;
+}
+
+function dispatchMerge(jobs, id, run) {
+  const job = jobs.mergeChain.then(run);
+  jobs.mergeChain = job.catch(() => {});
+  return dispatch(jobs, id, () => job);
+}
+
+/**
+ * Runs one full queue cycle:/**
  * Runs one full queue cycle:
  * 1. Reconciles any crashed worker processes.
  * 2. Processes existing open PRs serially through the merge gate.
@@ -449,7 +484,11 @@ export async function tickOnce({
   dryRun = false,
   maxRetries = 2,
   deps = {},
+  jobs = null,
 }) {
+  if (jobs && !dryRun) {
+    return dispatchCycle({ store, tracker, config, maxRetries, deps, jobs });
+  }
   const recovered = store.reconcileStaleRuns();
   const meta = store.readMeta();
   const issues = await tracker.fetchIssues();
@@ -560,5 +599,75 @@ export async function tickOnce({
     frontier,
     workerResults,
     mergeResults,
+  };
+}
+
+/**
+ * One cycle of a `queue start` loop: dispatches merge gates, fix rounds and
+ * workers into `jobs` and returns without waiting for them. Each job records
+ * its result on its ticket; the next cycle sees it.
+ */
+async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs }) {
+  const recovered = store.reconcileStaleRuns();
+  const meta = store.readMeta();
+  const issues = await tracker.fetchIssues();
+  const issueById = new Map(issues.map((i) => [i.id, i]));
+  const answered = await reconcileWaitingThreads({ store, issueById, config, tracker, deps });
+
+  const defaultBranch = resolveEffectiveBaseBranch(
+    store.repoRoot,
+    config,
+    deps.detectDefaultBranch || detectDefaultBranch,
+  );
+  const baseRef = (deps.resolveBaseRef || resolveBaseRef)(store.repoRoot, defaultBranch);
+  const idle = (t) => !jobs.running.has(t.id);
+
+  const mergeDispatched = [];
+  for (const ticket of store.listTickets().filter((t) => t.status === "pr_open" && idle(t))) {
+    mergeDispatched.push(ticket.id);
+    dispatchMerge(jobs, ticket.id, async () => {
+      const current = store.readTicket(ticket.id);
+      if (current?.status !== "pr_open") return;
+      await processPrSerial({ store, ticket: current, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, deps });
+    });
+  }
+
+  const frontier = selectFrontier({
+    issues,
+    ticketRecords: store.listTickets(),
+    limits: {
+      maxConcurrentSpecs: config.queue.maxConcurrentSpecs,
+      maxConcurrentTickets: config.queue.maxConcurrentTickets,
+    },
+    readyLabel: config.tracker.labels.ready,
+    blockedLabel: config.tracker.labels.blocked,
+  });
+  if (meta.paused) {
+    return { paused: true, dryRun: false, recovered, answered, frontier, dispatched: { merge: mergeDispatched, fix: [], worker: [] } };
+  }
+
+  const fixDispatched = [];
+  for (const ticket of store.listTickets().filter((t) => t.status === "fixing" && !t.pid && idle(t))) {
+    fixDispatched.push(ticket.id);
+    dispatch(jobs, ticket.id, () =>
+      runReviewFix({ store, ticket, issue: issueById.get(ticket.id) || null, config, tracker, deps }),
+    );
+  }
+
+  const workerDispatched = [];
+  for (const issue of frontier.selected.filter((i) => !jobs.running.has(i.id))) {
+    workerDispatched.push(issue.id);
+    dispatch(jobs, issue.id, () =>
+      runSingleWorker({ store, issue, config, baseBranch: defaultBranch, baseRef, tracker, maxRetries, deps }),
+    );
+  }
+
+  return {
+    paused: false,
+    dryRun: false,
+    recovered,
+    answered,
+    frontier,
+    dispatched: { merge: mergeDispatched, fix: fixDispatched, worker: workerDispatched },
   };
 }

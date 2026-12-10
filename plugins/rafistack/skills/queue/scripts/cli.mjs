@@ -8,7 +8,7 @@ import {
   VALID_EFFORTS,
   VALID_MERGE_LEVELS,
 } from "../../setup/scripts/setup-repo.mjs";
-import { buildStatusReport, formatMorningBrief, tickOnce } from "./runner.mjs";
+import { buildStatusReport, createJobs, formatMorningBrief, settleJobs, tickOnce } from "./runner.mjs";
 import { QueueStore, resolveQueueStateDir } from "./state.mjs";
 import { createTracker } from "./tracker.mjs";
 import { parseT3Model } from "./worker.mjs";
@@ -269,6 +269,8 @@ export async function main(argv) {
     process.on("SIGTERM", onStop);
 
     const pollMs = Math.max(5, Number(opts.pollSeconds) || 30) * 1000;
+    // Workers, fix rounds and merge gates run as jobs, so a cycle never waits for one.
+    const jobs = createJobs();
     while (!stopping) {
       const result = await tickOnce({
         store,
@@ -276,7 +278,11 @@ export async function main(argv) {
         config,
         dryRun: false,
         maxRetries: opts.maxRetries,
+        jobs,
       });
+      for (const { id, error } of jobs.errors.splice(0)) {
+        console.error(`[${new Date().toISOString()}] job for ${id} failed: ${error}`);
+      }
       const report = buildStatusReport({ store, config });
       if (opts.json) {
         console.log(JSON.stringify({ timestamp: new Date().toISOString(), result, report }));
@@ -284,6 +290,7 @@ export async function main(argv) {
         console.log(`\n[${new Date().toISOString()}]\n${formatMorningBrief(report)}`);
       }
       const hasWork =
+        jobs.running.size > 0 ||
         result.frontier.selected.length > 0 ||
         report.counts.running > 0 ||
         report.counts.waiting > 0 ||
@@ -297,6 +304,10 @@ export async function main(argv) {
       }
       if (stopping) break;
       await sleep(pollMs);
+    }
+    if (jobs.running.size > 0) {
+      console.log(`Waiting for ${jobs.running.size} running job(s) to finish: ${[...jobs.running.keys()].join(", ")}`);
+      await settleJobs(jobs);
     }
     return 0;
   }

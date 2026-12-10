@@ -519,6 +519,9 @@ export function spawnWorkerProcess({
     cwd: isT3 ? repoRoot : worktreePath,
     env,
     stdio: ["ignore", logFd, logFd],
+    // Its own process group: Ctrl-C on the queue loop stops the loop, which then
+    // waits for running workers, instead of killing them mid-work.
+    detached: true,
   });
 
   const done = new Promise((resolveDone) => {

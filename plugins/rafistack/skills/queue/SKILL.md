@@ -65,6 +65,13 @@ When a reviewer requests changes, the ticket moves to `fixing` instead of escala
 
 `brief` shows the round as `fix round <n>/<max>`. Other worker harnesses keep the old behavior: changes requested costs a worker attempt.
 
+## How the loop runs
+
+`start` without `--once` checks every `--poll-seconds` (default 30). Each cycle answers polled T3 threads, then dispatches merge gates, review fix rounds and new workers as jobs and returns without waiting for them. A slow worker or reviewer therefore never holds up another ticket's merge. Merge gates still run one at a time. `start --once` keeps waiting for everything it started.
+
+- Stop gracefully with `pause`: no new workers start, running ones finish, and their PRs still go through the merge gate. Then `resume`.
+- Ctrl-C (or SIGTERM) stops the loop after the current cycle. Workers run in their own process group, so they keep running, and the loop waits for them before it exits.
+
 ## Operating rules
 
 - Never merge PRs by hand during `/queue` — `scripts/cli.mjs` owns serial Merge-Level B/C integration behind its merge lock (including optional cross-provider review gates and path-scoped monorepo rebase verification) while workers stay on Merge Level A.
