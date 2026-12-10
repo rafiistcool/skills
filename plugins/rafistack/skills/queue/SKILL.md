@@ -54,8 +54,18 @@ With `--harness t3` (or `queue.harness: "t3"` in `.agents/toolkit.local.json`), 
 - When a worker thread asks a question, the ticket moves to `waiting`. `brief` lists it with the thread link. Once the user answers in T3 and the thread finishes, the next cycle picks up the PR from the thread's reply. No new worker starts.
 - A `t3` reviewer (`--review-harness t3`) runs in its own T3 worktree branched from the ticket branch. The queue removes that worktree after reading the verdict.
 
+## Review fix loop (`t3` harness)
+
+When a reviewer requests changes, the ticket moves to `fixing` instead of escalating:
+
+1. The queue sends every reviewer's findings to the worker thread that owns the ticket (`t3 thread send --wait`). The worker fixes them on the same branch and pushes. It opens no new PR.
+2. The ticket returns to `pr_open`. Once CI is green again, only the reviewers that requested changes review the new head. A `t3` reviewer does it in its own thread, with its kept worktree moved to the new head. Reviewers that approved keep their approval.
+3. After `queue.review.maxFixRounds` rounds (default 3) with changes still requested, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding, the ticket escalates to `needs-human`.
+
+`brief` shows the round as `fix round <n>/<max>`. Other worker harnesses keep the old behavior: changes requested costs a worker attempt.
+
 ## Operating rules
 
 - Never merge PRs by hand during `/queue` — `scripts/cli.mjs` owns serial Merge-Level B/C integration behind its merge lock (including optional cross-provider review gates and path-scoped monorepo rebase verification) while workers stay on Merge Level A.
 - Before starting a continuous loop (`start` without `--once`), run `plan` first and report the active spec, selected frontier tickets, configured limits (`maxConcurrentSpecs` / `maxConcurrentTickets`), and merge level.
-- When reporting `brief` or `status`, highlight merged PRs, any Level-A PRs waiting for manual merge, every `waiting` ticket with its T3 thread link, and every `needs-human` ticket with its failed check, cause, PR URL, and log path.
+- When reporting `brief` or `status`, highlight merged PRs, any Level-A PRs waiting for manual merge, every `waiting` ticket with its T3 thread link, every `fixing` ticket with its fix round, and every `needs-human` ticket with its failed check, cause, PR URL, and log path.

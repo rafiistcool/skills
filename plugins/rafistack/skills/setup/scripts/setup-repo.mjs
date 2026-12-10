@@ -104,6 +104,8 @@ export const DEFAULT_TOOLKIT = Object.freeze({
     review: {
       mode: "none",
       reviewers: [],
+      // Rounds in which the worker thread fixes review findings before the ticket escalates.
+      maxFixRounds: 3,
     },
     branch: {
       template: "rafistack/{id}",
@@ -976,6 +978,10 @@ export function validateToolkitConfig(config) {
           validateReviewerList(config.queue.review.reviewers, "queue.review.reviewers", errors, {
             harnesses: QUEUE_HARNESSES,
           });
+        }
+        const rounds = config.queue.review.maxFixRounds;
+        if (rounds !== undefined && !(Number.isInteger(rounds) && rounds >= 0)) {
+          errors.push("queue.review.maxFixRounds must be a non-negative integer");
         }
       }
     }

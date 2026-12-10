@@ -925,3 +925,15 @@ test("applyGlobalConfig and syncPstackSheets preserve live and dangling symlinks
     rmSync(dotfilesDir, { recursive: true, force: true });
   }
 });
+
+test("queue.review.maxFixRounds defaults to 3 and must be a non-negative integer", () => {
+  assert.equal(DEFAULT_TOOLKIT.queue.review.maxFixRounds, 3);
+  const zero = structuredClone(DEFAULT_TOOLKIT);
+  zero.queue.review.maxFixRounds = 0;
+  assert.deepEqual(validateToolkitConfig(zero), []);
+  for (const bad of [-1, 1.5, "3"]) {
+    const invalid = structuredClone(DEFAULT_TOOLKIT);
+    invalid.queue.review.maxFixRounds = bad;
+    assert.ok(validateToolkitConfig(invalid).some((e) => e.startsWith("queue.review.maxFixRounds")), String(bad));
+  }
+});

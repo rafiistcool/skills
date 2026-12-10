@@ -209,6 +209,9 @@ export async function main(argv) {
         attempt: 0,
         lastError: null,
         lastFailedCheck: null,
+        fixRound: 0,
+        reviewFindings: null,
+        rereview: [],
       });
     }
     if (opts.json) console.log(JSON.stringify({ meta, retried }, null, 2));

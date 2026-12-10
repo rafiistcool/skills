@@ -1,8 +1,10 @@
-import { handleFailure, processPrSerial } from "./merger.mjs";
+import { handleFailure, maxFixRounds, processPrSerial } from "./merger.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { IN_FLIGHT_STATUSES, ticketBranchName } from "./state.mjs";
 import {
+  buildReviewFixPrompt,
   buildWorkerPrompt,
+  declinedReviewFix,
   detectDefaultBranch,
   extractPrUrl,
   findWorktreeForBranch,
@@ -25,6 +27,7 @@ export function buildStatusReport({ store, config }) {
     waiting: [],
     retrying: [],
     pr_open: [],
+    fixing: [],
     ready_for_human: [],
     merging: [],
     merged: [],
@@ -54,6 +57,7 @@ export function buildStatusReport({ store, config }) {
     model: config.queue.model || "default",
     effort: config.queue.effort || "default",
     review: config.queue.review || { mode: "none", reviewers: [] },
+    maxFixRounds: maxFixRounds(config),
     tracker: config.tracker.provider,
     activeSpecs: [...activeSpecs],
     counts: {
@@ -61,6 +65,7 @@ export function buildStatusReport({ store, config }) {
       waiting: grouped.waiting.length,
       retrying: grouped.retrying.length,
       prOpen: grouped.pr_open.length,
+      fixing: grouped.fixing.length,
       readyForHuman: grouped.ready_for_human.length,
       merging: grouped.merging.length,
       merged: grouped.merged.length,
@@ -82,7 +87,7 @@ export function formatMorningBrief(report) {
     `rafistack queue (${report.repoRoot})`,
     `State: ${report.paused ? "PAUSED" : "ACTIVE"} | Base: ${report.baseBranch || "auto"} | Merge level: ${report.mergeLevel} | Worker: ${runtimeLabel} | Review gate: ${reviewLabel} | Limits: ${report.limits.maxConcurrentSpecs} spec(s), ${report.limits.maxConcurrentTickets} ticket(s)`,
     `Active specs: ${report.activeSpecs.length ? report.activeSpecs.join(", ") : "none"}`,
-    `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
+    `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, fixing=${report.counts.fixing}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
   ];
 
   if (report.tickets.merged.length) {
@@ -118,11 +123,18 @@ export function formatMorningBrief(report) {
     }
   }
 
-  const active = [...report.tickets.running, ...report.tickets.pr_open, ...report.tickets.merging, ...report.tickets.retrying];
+  const active = [
+    ...report.tickets.running,
+    ...report.tickets.pr_open,
+    ...report.tickets.fixing,
+    ...report.tickets.merging,
+    ...report.tickets.retrying,
+  ];
   if (active.length) {
     lines.push("", "In flight:");
     for (const t of active) {
-      lines.push(`- ${t.id} [${t.status}, attempt ${t.attempt}/${t.maxRetries}]: ${t.title}`);
+      const fix = t.fixRound ? `, fix round ${t.fixRound}/${report.maxFixRounds}` : "";
+      lines.push(`- ${t.id} [${t.status}, attempt ${t.attempt}/${t.maxRetries}${fix}]: ${t.title}`);
       if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
     }
   }
@@ -220,6 +232,9 @@ export async function runSingleWorker({
     pid: proc.pid ?? null,
     logPath,
     startedAt: ticket.startedAt || new Date().toISOString(),
+    fixRound: 0,
+    reviewFindings: null,
+    rereview: [],
   });
 
   const outcome = await proc.done;
@@ -267,6 +282,18 @@ export async function runSingleWorker({
 /** Moves a finished worker's ticket to `pr_open`, or fails it when no PR exists. */
 async function recordWorkerReply({ store, ticketId, issue, config, tracker, replyText, findPr }) {
   const ticket = store.readTicket(ticketId);
+  if (declinedReviewFix(replyText)) {
+    return await handleFailure({
+      store,
+      ticket,
+      issue,
+      config,
+      tracker,
+      reason: `Worker declined the review findings of fix round ${ticket.fixRound}: ${String(replyText).trim().slice(-600)}`,
+      failedCheck: "review-fix-declined",
+      allowRetry: false,
+    });
+  }
   let prUrl = extractPrUrl(replyText);
   let prNumber = parsePrNumber(prUrl);
   let headSha = null;
@@ -301,6 +328,62 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
     lastFailedCheck: null,
   });
   return { status: "pr_open", ticket: updated };
+}
+
+/**
+ * Sends a `fixing` ticket's review findings to the T3 worker thread that owns
+ * it. The thread fixes them on the same branch and pushes; the ticket returns
+ * to `pr_open`, and the next merge gate re-runs the reviewers that asked.
+ */
+export async function runReviewFix({ store, ticket, issue, config, tracker, deps = {} }) {
+  const spawnWorker = deps.spawnWorkerProcess || spawnWorkerProcess;
+  const findPr = deps.lookupPrByBranch || lookupPrByBranch;
+  const logPath = store.logPath(ticket.id, `${ticket.attempt}-fix-${ticket.fixRound}`);
+  const prompt = buildReviewFixPrompt({
+    ticket,
+    pr: { number: ticket.prNumber, url: ticket.prUrl },
+    findings: ticket.reviewFindings || [],
+    round: ticket.fixRound,
+    maxRounds: maxFixRounds(config),
+  });
+
+  const proc = spawnWorker({
+    harness: "t3",
+    prompt,
+    worktreePath: ticket.worktreePath,
+    logPath,
+    repoRoot: store.repoRoot,
+    threadId: ticket.threadId,
+  });
+  store.transitionTicket(ticket.id, "fixing", { pid: proc.pid ?? null, logPath });
+
+  const outcome = await proc.done;
+  const reply = proc.readLog();
+
+  if (outcome.waitingForHuman) {
+    const waiting = store.transitionTicket(ticket.id, "waiting", {
+      pid: null,
+      lastError: `Worker thread is waiting for your answer in fix round ${ticket.fixRound}${ticket.threadLink ? `: ${ticket.threadLink}` : ""}`,
+      lastFailedCheck: "worker-waiting",
+    });
+    return { status: "waiting", ticket: waiting };
+  }
+  if (outcome.spawnError || outcome.exitCode !== 0) {
+    const threadError = outcome.thread?.error ? `: ${outcome.thread.error}` : "";
+    return await handleFailure({
+      store,
+      ticket: store.readTicket(ticket.id),
+      issue,
+      config,
+      tracker,
+      reason: outcome.spawnError
+        ? `Review fix round ${ticket.fixRound} failed to start: ${outcome.spawnError}`
+        : `Review fix round ${ticket.fixRound} ended with code ${outcome.exitCode}${threadError}`,
+      failedCheck: "review-fix",
+      allowRetry: false,
+    });
+  }
+  return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: reply, findPr });
 }
 
 /**
@@ -410,9 +493,19 @@ export async function tickOnce({
     };
   }
 
+  // Review fixes go to the worker threads that own their tickets, alongside new workers.
+  const fixResults = store
+    .listTickets()
+    .filter((t) => t.status === "fixing" && !t.pid)
+    .map(async (ticket) => {
+      const res = await runReviewFix({ store, ticket, issue: issueById.get(ticket.id) || null, config, tracker, deps });
+      return { id: ticket.id, fix: true, ...res };
+    });
+
   // Launch selected workers concurrently (each owns an isolated worktree, branch, and ticket file).
-  const workerResults = await Promise.all(
-    frontier.selected.map(async (issue) => {
+  const workerResults = await Promise.all([
+    ...fixResults,
+    ...frontier.selected.map(async (issue) => {
       const res = await runSingleWorker({
         store,
         issue,
@@ -425,7 +518,7 @@ export async function tickOnce({
       });
       return { id: issue.id, ...res };
     }),
-  );
+  ]);
 
   // Serially integrate any PRs opened by workers in this cycle.
   const newlyOpen = store

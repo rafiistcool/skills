@@ -2,11 +2,21 @@ import { execFileSync } from "node:child_process";
 
 import {
   buildReviewPrompt,
+  buildRereviewPrompt,
   cleanupWorktree,
   parseReviewVerdict,
+  refreshReviewCheckout,
   removeWorktreeAndBranch,
   spawnWorkerProcess,
 } from "./worker.mjs";
+
+export const DEFAULT_MAX_FIX_ROUNDS = 3;
+
+/** How many times the review gate sends findings back to the worker thread before it escalates. */
+export function maxFixRounds(config) {
+  const value = config?.queue?.review?.maxFixRounds;
+  return Number.isInteger(value) && value >= 0 ? value : DEFAULT_MAX_FIX_ROUNDS;
+}
 
 const FAILING_CONCLUSIONS = new Set([
   "FAILURE",
@@ -272,6 +282,12 @@ export function mergePrByHead({ repoRoot, prNumber, headSha }) {
   );
 }
 
+/**
+ * Runs the review gate on the PR head. After a fix round only the reviewers
+ * that requested changes run again, each in its own T3 thread when it has one.
+ * Returns `changesRequested` (one entry per such reviewer, with its thread and
+ * worktree kept for the re-review) when any reviewer wants changes.
+ */
 export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, config, deps = {} }) {
   const reviewCfg = config?.queue?.review;
   const reviewers = Array.isArray(reviewCfg?.reviewers) ? reviewCfg.reviewers : [];
@@ -286,24 +302,44 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
 
   const spawnReviewer = deps.spawnReviewerProcess || deps.spawnWorkerProcess || spawnWorkerProcess;
   const removeWorkspace = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
+  const refreshCheckout = deps.refreshReviewCheckout || refreshReviewCheckout;
+  const rereview = new Map((ticket.rereview || []).map((r) => [r.reviewerIndex, r]));
+  const changesRequested = [];
 
   for (let i = 0; i < reviewers.length; i++) {
+    if (rereview.size > 0 && !rereview.has(i)) continue;
     const reviewer = reviewers[i];
-    const prompt = buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer });
-    const logPath = store.reviewLogPath(ticket.id, headSha || "head", i);
+    const previous = rereview.get(i);
     const label = [reviewer.harness, reviewer.model].filter(Boolean).join(":");
+    const logPath = store.reviewLogPath(ticket.id, headSha || "head", i);
+    const sameThread = reviewer.harness === "t3" && Boolean(previous?.threadId && previous?.worktreePath);
+
+    if (sameThread) {
+      try {
+        refreshCheckout({ repoRoot: store.repoRoot, worktreePath: previous.worktreePath, branch: ticket.branch });
+      } catch (error) {
+        return {
+          ok: false,
+          failedCheck: `queue-review:${label}`,
+          reason: `Could not put reviewer ${label}'s checkout on the fixed head: ${String(error.stderr || error.message).trim().slice(0, 400)}`,
+        };
+      }
+    }
 
     const proc = spawnReviewer({
       harness: reviewer.harness,
       model: reviewer.model || "",
       effort: reviewer.effort || "",
-      prompt,
+      prompt: sameThread
+        ? buildRereviewPrompt({ ticket, baseRef, pr })
+        : buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }),
       worktreePath: ticket.worktreePath,
       logPath,
-      // A `t3` reviewer gets its own T3 worktree, branched from the ticket branch.
+      // A new `t3` reviewer gets its own T3 worktree, branched from the ticket branch.
       repoRoot: store.repoRoot,
       baseRef: ticket.branch,
       title: `Review ${ticket.id}${reviewer.role ? ` (${reviewer.role})` : ""}`,
+      threadId: sameThread ? previous.threadId : "",
     });
 
     const outcome = await proc.done;
@@ -317,14 +353,14 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
         reason: `Reviewer ${label} asked a question instead of giving a verdict${outcome.thread?.link ? `: ${outcome.thread.link}` : ""}`,
       };
     }
-    if (outcome.thread?.worktreePath) {
-      removeWorkspace({
-        repoRoot: store.repoRoot,
-        worktreePath: outcome.thread.worktreePath,
-        branch: outcome.thread.branch,
-      });
+    const failed = Boolean(outcome.spawnError) || outcome.exitCode !== 0;
+    const parsed = failed ? null : parseReviewVerdict(output);
+    const thread = outcome.thread || (sameThread ? { id: previous.threadId, worktreePath: previous.worktreePath } : null);
+    // A reviewer that requested changes keeps its worktree for the re-review in its thread.
+    if (parsed?.verdict !== "CHANGES_REQUESTED" && thread?.worktreePath) {
+      removeWorkspace({ repoRoot: store.repoRoot, worktreePath: thread.worktreePath, branch: thread.branch });
     }
-    if (outcome.spawnError || outcome.exitCode !== 0) {
+    if (failed) {
       return {
         ok: false,
         failedCheck: `queue-review:${label}`,
@@ -333,20 +369,35 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
           : `Reviewer ${label} exited with code ${outcome.exitCode}${outcome.thread?.error ? `: ${outcome.thread.error}` : ""}`,
       };
     }
-
-    const parsed = parseReviewVerdict(output);
+    if (parsed.verdict === "CHANGES_REQUESTED") {
+      const inThread = reviewer.harness === "t3" && thread?.id && thread?.worktreePath;
+      changesRequested.push({
+        reviewerIndex: i,
+        label,
+        summary: parsed.summary,
+        details: parsed.details,
+        threadId: inThread ? thread.id : null,
+        worktreePath: inThread ? thread.worktreePath : null,
+      });
+      continue;
+    }
     if (parsed.verdict !== "APPROVE") {
       return {
         ok: false,
         failedCheck: `queue-review:${label}`,
-        reason:
-          parsed.verdict === "CHANGES_REQUESTED"
-            ? `Reviewer ${label} requested changes: ${parsed.summary}`
-            : `Reviewer ${label} did not emit REVIEW_VERDICT=APPROVE: ${parsed.summary}`,
+        reason: `Reviewer ${label} did not emit REVIEW_VERDICT=APPROVE: ${parsed.summary}`,
       };
     }
   }
 
+  if (changesRequested.length > 0) {
+    return {
+      ok: false,
+      changesRequested,
+      failedCheck: `queue-review:${changesRequested[0].label}`,
+      reason: changesRequested.map((c) => `Reviewer ${c.label} requested changes: ${c.summary}`).join("\n"),
+    };
+  }
   return { ok: true, reviewedHeadSha: headSha };
 }
 
@@ -455,6 +506,9 @@ export async function processPrSerial({
     if (decision.action === "merge") {
       if (mergeLevel === "B") {
         const reviewResult = await reviewGate({ store, ticket, issue, pr, baseRef, config, deps });
+        if (reviewResult.changesRequested) {
+          return await handleChangesRequested({ store, ticket: store.readTicket(ticket.id), issue, config, tracker, reviewResult, deps });
+        }
         if (!reviewResult.ok) {
           return await handleFailure({
             store,
@@ -471,6 +525,8 @@ export async function processPrSerial({
         if (reviewResult.reviewedHeadSha) {
           ticket = store.transitionTicket(ticket.id, "pr_open", {
             reviewedHeadSha: reviewResult.reviewedHeadSha,
+            reviewFindings: null,
+            rereview: [],
           });
         }
       }
@@ -523,6 +579,49 @@ export async function processPrSerial({
   } finally {
     release();
   }
+}
+
+/**
+ * Sends the review findings back to the worker thread that owns the ticket
+ * (status `fixing`; the runner dispatches it), or escalates once the fix
+ * rounds are used up or the worker is no T3 thread.
+ */
+async function handleChangesRequested({ store, ticket, issue, config, tracker, reviewResult, deps }) {
+  const round = (ticket.fixRound || 0) + 1;
+  const limit = maxFixRounds(config);
+  const usesThread = config.queue?.harness === "t3" && Boolean(ticket.threadId);
+  if (usesThread && round <= limit) {
+    const updated = store.transitionTicket(ticket.id, "fixing", {
+      pid: null,
+      fixRound: round,
+      reviewFindings: reviewResult.changesRequested.map(({ label, details }) => ({ label, details })),
+      rereview: reviewResult.changesRequested.map(({ reviewerIndex, label, threadId, worktreePath }) => ({
+        reviewerIndex,
+        label,
+        threadId,
+        worktreePath,
+      })),
+      lastError: reviewResult.reason,
+      lastFailedCheck: reviewResult.failedCheck,
+    });
+    return { status: "fixing", ticket: updated };
+  }
+
+  const removeWorkspace = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
+  for (const c of reviewResult.changesRequested) {
+    if (c.worktreePath) removeWorkspace({ repoRoot: store.repoRoot, worktreePath: c.worktreePath });
+  }
+  return await handleFailure({
+    store,
+    ticket,
+    issue,
+    config,
+    tracker,
+    reason: usesThread ? `Still changes requested after ${limit} fix round(s): ${reviewResult.reason}` : reviewResult.reason,
+    failedCheck: reviewResult.failedCheck,
+    // A fresh worker would not know the PR or the findings, so a T3 ticket escalates instead.
+    allowRetry: !usesThread,
+  });
 }
 
 export async function handleFailure({ store, ticket, issue, config, tracker, reason, failedCheck, allowRetry = true }) {

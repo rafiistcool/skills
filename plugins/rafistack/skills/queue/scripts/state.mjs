@@ -21,13 +21,14 @@ export const TICKET_STATUSES = new Set([
   "waiting",
   "retrying",
   "pr_open",
+  "fixing",
   "ready_for_human",
   "merging",
   "merged",
   "needs_human",
 ]);
 
-export const IN_FLIGHT_STATUSES = new Set(["running", "waiting", "retrying", "pr_open", "merging"]);
+export const IN_FLIGHT_STATUSES = new Set(["running", "waiting", "retrying", "pr_open", "fixing", "merging"]);
 
 const ALLOWED_TRANSITIONS = Object.freeze({
   queued: new Set(["running", "needs_human"]),
@@ -35,7 +36,9 @@ const ALLOWED_TRANSITIONS = Object.freeze({
   // A `t3` worker thread asked a question; the queue polls it each cycle.
   waiting: new Set(["pr_open", "retrying", "needs_human"]),
   retrying: new Set(["running", "needs_human"]),
-  pr_open: new Set(["ready_for_human", "merging", "retrying", "needs_human"]),
+  pr_open: new Set(["ready_for_human", "merging", "fixing", "retrying", "needs_human"]),
+  // The worker thread fixes the review gate's findings on the same branch.
+  fixing: new Set(["pr_open", "waiting", "needs_human"]),
   ready_for_human: new Set(["merging", "merged", "needs_human"]),
   merging: new Set(["merged", "pr_open", "retrying", "needs_human"]),
   merged: new Set([]),
@@ -231,6 +234,11 @@ export class QueueStore {
       logPath: null,
       threadId: null,
       threadLink: null,
+      // Review fix loop: rounds sent to the worker thread, the findings of the
+      // last round, and the reviewers that must re-review the fixed head.
+      fixRound: 0,
+      reviewFindings: null,
+      rereview: [],
       lastError: null,
       lastFailedCheck: null,
       createdAt: now,
@@ -260,6 +268,17 @@ export class QueueStore {
   reconcileStaleRuns() {
     const recovered = [];
     for (const ticket of this.listTickets()) {
+      if (ticket.status === "fixing" && ticket.pid && !isProcessAlive(ticket.pid)) {
+        // The T3 worker thread outlives the queue process, so keep polling it.
+        recovered.push(
+          this.transitionTicket(ticket.id, "waiting", {
+            pid: null,
+            lastError: `Lost the queue process during fix round ${ticket.fixRound}; polling the worker thread`,
+            lastFailedCheck: "worker-process",
+          }),
+        );
+        continue;
+      }
       if (ticket.status === "running" && ticket.pid && !isProcessAlive(ticket.pid)) {
         const nextStatus = ticket.attempt < ticket.maxRetries ? "retrying" : "needs_human";
         const updated = this.transitionTicket(ticket.id, nextStatus, {

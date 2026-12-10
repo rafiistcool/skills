@@ -242,17 +242,77 @@ export function buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }) {
     .join("\n");
 }
 
+/**
+ * The message the review gate sends to the worker thread that owns the ticket:
+ * fix the findings on the same branch and push, or decline.
+ */
+export function buildReviewFixPrompt({ ticket, pr, findings, round, maxRounds }) {
+  return [
+    `## Review fix round ${round}/${maxRounds} for ${ticket.id}`,
+    `The queue's review gate requested changes on PR #${pr?.number || ticket.prNumber || "unknown"}${pr?.url ? ` (${pr.url})` : ""}.`,
+    "",
+    ...findings.flatMap((f) => [`### Reviewer ${f.label}`, f.details, ""]),
+    "## What to do",
+    `- Fix every finding in your worktree on branch \`${ticket.branch}\`, with a test where the finding is a bug, run the checks, and push to the same branch. Do not open a new pull request.`,
+    "- Verify each finding against the code first. When a finding is wrong, do not change the code for it. Say why in your reply and end it with the line `REVIEW_FIX=DECLINED`; a human then decides.",
+    "- Do not merge the pull request. The reviewers who requested changes re-review the pushed head.",
+    "- End your final response with a line in the exact form: `PR_URL=<pull-request-url>`.",
+  ].join("\n");
+}
+
+/** The message a reviewer gets in its own thread once the worker pushed fixes for its findings. */
+export function buildRereviewPrompt({ ticket, baseRef, pr }) {
+  return [
+    `## Re-review PR #${pr?.number || ticket.prNumber || "unknown"} for ${ticket.id}`,
+    `The worker pushed fixes for the findings you requested. Your checkout now is at the new head${pr?.headRefOid ? ` \`${pr.headRefOid.slice(0, 12)}\`` : ""}.`,
+    `Diff range: \`git diff ${baseRef}...HEAD\``,
+    "",
+    "- Check that each of your findings is fixed, and that the fix introduced no new real bug or regression.",
+    "- Do not modify tracked files, commit, or merge.",
+    "- End your final response with an exact verdict line:",
+    "  - `REVIEW_VERDICT=APPROVE` when no blocking issues remain",
+    "  - `REVIEW_VERDICT=CHANGES_REQUESTED` followed by concise bullet findings with file paths and line numbers when blocking issues remain.",
+  ].join("\n");
+}
+
+/** True when the worker's reply to a review fix round declines the findings. */
+export function declinedReviewFix(text) {
+  return /REVIEW_FIX=DECLINED/.test(String(text || ""));
+}
+
+/**
+ * `summary` is short enough for a ticket's `lastError`. `details` is the full
+ * text after the verdict line, which the worker thread gets to fix.
+ */
 export function parseReviewVerdict(text) {
-  if (!text) return { verdict: "UNKNOWN", summary: "Empty reviewer output" };
+  if (!text) return { verdict: "UNKNOWN", summary: "Empty reviewer output", details: "" };
   const matches = [...String(text).matchAll(/REVIEW_VERDICT=(APPROVE|CHANGES_REQUESTED)/g)];
   if (!matches.length) {
-    return { verdict: "UNKNOWN", summary: String(text).trim().slice(-500) };
+    const tail = String(text).trim().slice(-500);
+    return { verdict: "UNKNOWN", summary: tail, details: tail };
   }
   const last = matches[matches.length - 1];
   const verdict = last[1];
   const tail = String(text).slice(last.index + last[0].length).trim();
-  const summary = tail || String(text).trim().slice(-500);
-  return { verdict, summary: summary.slice(0, 800) };
+  const details = tail || String(text).trim().slice(-2000);
+  return { verdict, summary: details.slice(0, 800), details };
+}
+
+/**
+ * Puts a reviewer's worktree on the PR's current head, so a re-review in the
+ * reviewer's own T3 thread reads the fixed code. Re-creates the worktree when
+ * it was removed.
+ */
+export function refreshReviewCheckout({ repoRoot, worktreePath, branch }) {
+  execFileSync("git", ["-C", repoRoot, "fetch", "origin", branch], { stdio: "pipe" });
+  const head = `refs/remotes/origin/${branch}`;
+  if (existsSync(worktreePath)) {
+    execFileSync("git", ["-C", worktreePath, "checkout", "--force", "--detach", head], { stdio: "pipe" });
+    return;
+  }
+  execFileSync("git", ["-C", repoRoot, "worktree", "prune"], { stdio: "ignore" });
+  mkdirSync(dirname(worktreePath), { recursive: true });
+  execFileSync("git", ["-C", repoRoot, "worktree", "add", "--detach", worktreePath, head], { stdio: "pipe" });
 }
 
 /**
@@ -287,6 +347,7 @@ export function buildRuntimeInvocation({
   baseRef = "",
   branch = "",
   title = "",
+  threadId = "",
 }) {
   const trimmedModel = typeof model === "string" ? model.trim() : "";
   const trimmedEffort = typeof effort === "string" ? effort.trim() : "";
@@ -312,6 +373,8 @@ export function buildRuntimeInvocation({
       return { bin: "codex", args };
     }
     case "t3": {
+      // A follow-up goes to the thread that already owns the work, in its worktree and model.
+      if (threadId) return { bin: "t3", args: ["thread", "send", threadId, prompt, "--wait", "--json"] };
       // T3 creates the worktree itself (`--worktree <base>`), so the thread
       // shows up in the T3 sidebar bound to that checkout.
       const args = ["thread", "start", repoRoot, prompt, "--worktree", baseRef];
@@ -422,12 +485,13 @@ export function spawnWorkerProcess({
   baseRef = "",
   branch = "",
   title = "",
+  threadId = "",
   env = process.env,
 }) {
   mkdirSync(dirname(logPath), { recursive: true });
   let invocation;
   try {
-    invocation = buildRuntimeInvocation({ harness, model, effort, prompt, worktreePath, repoRoot, baseRef, branch, title });
+    invocation = buildRuntimeInvocation({ harness, model, effort, prompt, worktreePath, repoRoot, baseRef, branch, title, threadId });
   } catch (error) {
     return {
       pid: null,
