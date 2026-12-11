@@ -10,7 +10,7 @@ import { evaluateMergeGate, processPrSerial, runQueueReviewGate, selectVerificat
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
-import { createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
+import { createLinearTracker, createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
 import {
   buildRereviewPrompt,
   buildReviewPrompt,
@@ -1339,6 +1339,11 @@ test("a started T3 worker that no queue loop owns is handed to the thread poller
     store.reconcileStaleRuns({ owned: new Set() });
     assert.equal(store.readTicket("ENG-6").status, "waiting");
     assert.equal(store.readTicket("ENG-6").threadId, "mcp:orphan");
+    assert.match(
+      formatMorningBrief(buildStatusReport({ store, config })),
+      /ENG-6 \[still working, picked up after a queue restart\]/,
+      "an adopted worker does not look like it waits for a person",
+    );
     assert.equal(store.readTicket("ENG-7").status, "fixing", "a fix round not yet started stays queued");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1420,6 +1425,85 @@ test("a PR someone merged by hand moves its ticket to merged and marks the issue
     assert.equal(result.status, "merged");
     assert.equal(store.readTicket("ENG-10").status, "merged");
     assert.deepEqual(marked, ["ENG-10"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the Linear tracker moves a not-yet-started issue to the team's first started state", async () => {
+  const updates = [];
+  const fetchImpl = async (_url, { body }) => {
+    const { query, variables } = JSON.parse(body);
+    let data = { issueUpdate: { success: true } };
+    if (query.includes("TeamMeta")) {
+      data = {
+        teams: {
+          nodes: [
+            {
+              id: "team",
+              key: "ENG",
+              labels: { nodes: [] },
+              states: {
+                nodes: [
+                  { id: "s-backlog", name: "Backlog", type: "backlog", position: 0 },
+                  { id: "s-review", name: "In Review", type: "started", position: 3 },
+                  { id: "s-progress", name: "In Progress", type: "started", position: 2 },
+                ],
+              },
+            },
+          ],
+        },
+      };
+    } else {
+      updates.push(variables);
+    }
+    return { ok: true, json: async () => ({ data }) };
+  };
+  const tracker = createLinearTracker({ team: "ENG", apiKey: "test-key", fetchImpl });
+
+  await tracker.markStarted({ id: "ENG-1", internalId: "i-1", stateType: "backlog" });
+  await tracker.markStarted({ id: "ENG-2", internalId: "i-2", stateType: "started" });
+
+  assert.deepEqual(updates, [{ id: "i-1", stateId: "s-progress" }], "an issue already started keeps its state");
+});
+
+test("starting a worker marks its issue started, and a tracker error does not stop the worker", async () => {
+  const dir = makeTempDir("rafistack-q-started-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({ queue: { harness: "claude", maxConcurrentSpecs: 1, maxConcurrentTickets: 1, defaultMergeLevel: "A" } });
+    const started = [];
+    const tracker = {
+      async fetchIssues() {
+        return [{ id: "ENG-1", specId: "SPEC-1", title: "Start me", labels: ["ready-for-agent"], blockedBy: [], priority: 1, createdAt: "2026-01-01" }];
+      },
+      async markStarted(issue) {
+        started.push(issue.id);
+        throw new Error("Linear is down");
+      },
+      async markMerged() {},
+      async markNeedsHuman() {},
+    };
+    const text = "Done\nPR_URL=https://github.com/acme/repo/pull/7\n";
+    await tickOnce({
+      store,
+      tracker,
+      config,
+      deps: {
+        detectDefaultBranch: () => "main",
+        resolveBaseRef: () => "origin/main",
+        prepareWorktree: ({ worktreePath }) => mkdirSync(worktreePath, { recursive: true }),
+        cleanupWorktree: () => {},
+        spawnWorkerProcess: ({ logPath }) => {
+          mkdirSync(join(dir, "state", "logs"), { recursive: true });
+          writeFileSync(logPath, text);
+          return { pid: 1, done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null }), readLog: () => text };
+        },
+        fetchPrStatus: () => ({ number: 7, url: "https://github.com/acme/repo/pull/7", state: "OPEN", isDraft: false, headRefOid: "sha-7" }),
+      },
+    });
+    assert.deepEqual(started, ["ENG-1"]);
+    assert.equal(store.readTicket("ENG-1").status, "ready_for_human");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

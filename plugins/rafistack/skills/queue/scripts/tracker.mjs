@@ -25,6 +25,8 @@ async function linearGraphQL(apiKey, query, variables = {}, fetchImpl = globalTh
   return payload.data;
 }
 
+const NOT_STARTED_STATES = new Set(["triage", "backlog", "unstarted"]);
+
 export function normalizeLinearIssues(nodes) {
   const blockedByMap = new Map();
   for (const node of nodes) {
@@ -81,7 +83,7 @@ export function createLinearTracker({ team, apiKey = process.env.LINEAR_API_KEY,
             id
             key
             labels { nodes { id name } }
-            states { nodes { id name type } }
+            states { nodes { id name type position } }
           }
         }
       }`,
@@ -204,6 +206,24 @@ export function createLinearTracker({ team, apiKey = process.env.LINEAR_API_KEY,
           issueUpdate(id: $id, input: { labelIds: $labelIds }) { success }
         }`,
         { id: issue.internalId, labelIds: [...nextLabelIds] },
+        fetchImpl,
+      );
+    },
+
+    /** Moves an issue that has not started yet to the team's first started state (In Progress). */
+    async markStarted(issue) {
+      if (!NOT_STARTED_STATES.has(String(issue.stateType || "").toLowerCase())) return;
+      const meta = await getTeamMeta();
+      const [startedState] = meta.states.nodes
+        .filter((s) => s.type === "started")
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+      if (!startedState) return;
+      await linearGraphQL(
+        apiKey,
+        `mutation StartIssue($id: String!, $stateId: String!) {
+          issueUpdate(id: $id, input: { stateId: $stateId }) { success }
+        }`,
+        { id: issue.internalId, stateId: startedState.id },
         fetchImpl,
       );
     },

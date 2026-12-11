@@ -108,7 +108,12 @@ export function formatMorningBrief(report) {
   if (report.tickets.waiting.length) {
     lines.push("", "Waiting on T3 threads (the queue picks the result up once the thread reports it):");
     for (const t of report.tickets.waiting) {
-      const why = t.lastFailedCheck === "worker-unfinished" ? "still working, no PR_URL yet" : "waiting for your answer";
+      const why =
+        t.lastFailedCheck === "worker-unfinished"
+          ? "still working, no PR_URL yet"
+          : t.lastFailedCheck === "worker-process"
+            ? "still working, picked up after a queue restart"
+            : "waiting for your answer";
       lines.push(`- ${t.id} [${why}]: ${t.title}`);
       if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
     }
@@ -239,6 +244,10 @@ export async function runSingleWorker({
     rereview: [],
     threadId: null,
     threadLink: null,
+  });
+  // The status is a courtesy for people watching the tracker; a tracker error must not stop the worker.
+  tracker?.markStarted?.(issue).catch((error) => {
+    console.error(`[${new Date().toISOString()}] could not mark ${issue.id} started: ${error.message}`);
   });
   proc.threadStarted?.then((found) => {
     const current = store.readTicket(issue.id);
