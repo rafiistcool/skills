@@ -1,6 +1,6 @@
 {
   "name": "rafistack-installer",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "description": "Install rafistack into the target agent harnesses on this machine: Antigravity (agy), Claude Code, and Codex.",
   "type": "module",
   "bin": {

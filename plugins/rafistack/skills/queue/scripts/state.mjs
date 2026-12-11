@@ -36,7 +36,7 @@ const ALLOWED_TRANSITIONS = Object.freeze({
   // A `t3` worker thread asked a question; the queue polls it each cycle.
   waiting: new Set(["pr_open", "retrying", "needs_human"]),
   retrying: new Set(["running", "needs_human"]),
-  pr_open: new Set(["ready_for_human", "merging", "fixing", "retrying", "needs_human"]),
+  pr_open: new Set(["ready_for_human", "merging", "merged", "fixing", "retrying", "needs_human"]),
   // The worker thread fixes the review gate's findings on the same branch.
   fixing: new Set(["pr_open", "waiting", "needs_human"]),
   ready_for_human: new Set(["merging", "merged", "needs_human"]),

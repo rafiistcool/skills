@@ -1396,3 +1396,31 @@ test("T3 reviewers settle their own thread, and the worker prompt names no merge
   const worker = buildWorkerPrompt({ issue: { id: "ENG-9", title: "x" }, branch: "b", config: makeConfig({ queue: { defaultMergeLevel: "B" } }), attempt: 1 });
   assert.doesNotMatch(worker, /Merge Level A/);
 });
+
+test("a PR someone merged by hand moves its ticket to merged and marks the issue merged", async () => {
+  const dir = makeTempDir("rafistack-q-hand-merged-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-10", specId: "SPEC-1", title: "Merged by hand", maxRetries: 2 });
+    store.transitionTicket("ENG-10", "running", { attempt: 1 });
+    const ticket = store.transitionTicket("ENG-10", "pr_open", { prUrl: "https://github.com/acme/repo/pull/10", prNumber: 10 });
+    const marked = [];
+    const result = await processPrSerial({
+      store,
+      ticket,
+      issue: { id: "ENG-10", title: "Merged by hand" },
+      config: makeConfig({ queue: { defaultMergeLevel: "B" } }),
+      baseRef: "origin/main",
+      tracker: { markMerged: async (issue) => marked.push(issue.id) },
+      deps: {
+        fetchPrStatus: () => ({ number: 10, url: ticket.prUrl, state: "MERGED", headRefOid: "sha-10" }),
+        cleanupWorktree: () => {},
+      },
+    });
+    assert.equal(result.status, "merged");
+    assert.equal(store.readTicket("ENG-10").status, "merged");
+    assert.deepEqual(marked, ["ENG-10"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
