@@ -178,6 +178,12 @@ const FOREGROUND_RULE =
   "- Run every check and test in the foreground and wait for it. Do not end your turn while anything still runs in the background; push before you end it.";
 
 /** True when a worker reply carries the `PR_URL=` line the prompts ask for. */
+// T3 keeps a finished thread in the sidebar until it is settled, and the queue's
+// CLI cannot settle one, so the reviewer settles its own thread. A re-review
+// message wakes it again.
+const SETTLE_RULE =
+  "- Before your final response, call the T3 tool `t3_thread_organize` with action `settle` and no threadId. It settles this finished review thread when your turn ends.";
+
 export function hasPrUrlTag(text) {
   return /PR_URL=https?:\/\//.test(String(text || ""));
 }
@@ -214,7 +220,7 @@ export function buildWorkerPrompt({ issue, branch, baseBranch = "", worktreePath
     issue.description || "(No description provided.)",
     ...retryBlock,
     "",
-    "## Workspace and delivery contract (Merge Level A)",
+    "## Workspace and delivery contract",
     worktreePath
       ? `- Work directly inside this isolated worktree: ${worktreePath}`
       : "- Your working directory is an isolated worktree created for this ticket. Work there.",
@@ -246,6 +252,7 @@ export function buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }) {
     "- Focus on real bugs, regressions, security issues, missing edge cases, and violations of the ticket intent.",
     "- Ignore pure style nits or speculative future risks.",
     "- Verify any non-trivial concern against the actual code (or run a read-only check/test).",
+    reviewer?.harness === "t3" ? SETTLE_RULE : "",
     "- End your final response with an exact verdict line:",
     "  - `REVIEW_VERDICT=APPROVE` when no blocking issues exist",
     "  - `REVIEW_VERDICT=CHANGES_REQUESTED` followed by concise bullet findings with file paths and line numbers when blocking issues exist.",
@@ -259,16 +266,17 @@ export function buildReviewPrompt({ ticket, issue, baseRef, pr, reviewer }) {
  * fix the findings on the same branch and push, or decline.
  */
 export function buildReviewFixPrompt({ ticket, pr, findings, round, maxRounds }) {
+  const heading = (f) => (f.source === "ci" || f.source === "rebase" ? `### ${f.label}` : `### Reviewer ${f.label}`);
   return [
-    `## Review fix round ${round}/${maxRounds} for ${ticket.id}`,
-    `The queue's review gate requested changes on PR #${pr?.number || ticket.prNumber || "unknown"}${pr?.url ? ` (${pr.url})` : ""}.`,
+    `## Fix round ${round}/${maxRounds} for ${ticket.id}`,
+    `The queue's merge gate sent PR #${pr?.number || ticket.prNumber || "unknown"}${pr?.url ? ` (${pr.url})` : ""} back to you.`,
     "",
-    ...findings.flatMap((f) => [`### Reviewer ${f.label}`, f.details, ""]),
+    ...findings.flatMap((f) => [heading(f), f.details, ""]),
     "## What to do",
     `- Fix every finding in your worktree on branch \`${ticket.branch}\`, with a test where the finding is a bug, run the checks, and push to the same branch. Do not open a new pull request.`,
     FOREGROUND_RULE,
     "- Verify each finding against the code first. When a finding is wrong, do not change the code for it. Say why in your reply and end it with the line `REVIEW_FIX=DECLINED`; a human then decides.",
-    "- Do not merge the pull request. The reviewers who requested changes re-review the pushed head.",
+    "- Do not merge the pull request. CI and the review gate check the pushed head.",
     "- End your final response with a line in the exact form: `PR_URL=<pull-request-url>`.",
   ].join("\n");
 }
@@ -282,6 +290,7 @@ export function buildRereviewPrompt({ ticket, baseRef, pr }) {
     "",
     "- Check that each of your findings is fixed, and that the fix introduced no new real bug or regression.",
     "- Do not modify tracked files, commit, or merge.",
+    SETTLE_RULE,
     "- End your final response with an exact verdict line:",
     "  - `REVIEW_VERDICT=APPROVE` when no blocking issues remain",
     "  - `REVIEW_VERDICT=CHANGES_REQUESTED` followed by concise bullet findings with file paths and line numbers when blocking issues remain.",
@@ -437,6 +446,30 @@ export function lookupPrByBranch({ repoRoot, branch }) {
   return null;
 }
 
+/**
+ * The newest thread titled `title` created after `since` (ms), as
+ * `{ threadId, link }`, or null when T3 lists none within `tries` attempts.
+ */
+export async function findT3ThreadByTitle({ repoRoot, title, since, tries = 15, delayMs = 2000 }) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const out = execFileSync("t3", ["thread", "list", "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const parsed = JSON.parse(out);
+      const threads = Array.isArray(parsed) ? parsed : parsed.threads || [];
+      const match = threads.find((t) => t.title === title && Date.parse(t.createdAt) >= since);
+      if (match?.threadId) return { threadId: match.threadId, link: match.link || null };
+    } catch {
+      // T3 not reachable this time; try again.
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+  }
+  return null;
+}
+
 /** The one-line JSON that `t3 thread start --wait --json` prints. */
 export function parseT3Result(text) {
   for (const line of String(text || "").split("\n")) {
@@ -557,6 +590,9 @@ export function spawnWorkerProcess({
   return {
     pid: child.pid,
     done,
+    // `t3 thread start --wait` prints the thread id only at the end. Finding the
+    // new thread by title right away lets a later queue loop take it over.
+    threadStarted: isT3 && !threadId && title ? findT3ThreadByTitle({ repoRoot, title, since: Date.now() - 5000 }) : null,
     readLog: () => {
       const raw = readRawLog();
       if (!isT3) return raw;

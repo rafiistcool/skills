@@ -237,6 +237,14 @@ export async function runSingleWorker({
     fixRound: 0,
     reviewFindings: null,
     rereview: [],
+    threadId: null,
+    threadLink: null,
+  });
+  proc.threadStarted?.then((found) => {
+    const current = store.readTicket(issue.id);
+    if (found && current?.status === "running" && current.attempt === attempt && !current.threadId) {
+      store.transitionTicket(issue.id, "running", { threadId: found.threadId, threadLink: found.link });
+    }
   });
 
   const outcome = await proc.done;
@@ -291,7 +299,7 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
       issue,
       config,
       tracker,
-      reason: `Worker declined the review findings of fix round ${ticket.fixRound}: ${String(replyText).trim().slice(-600)}`,
+      reason: `Worker declined the findings of fix round ${ticket.fixRound}: ${String(replyText).trim().slice(-600)}`,
       failedCheck: "review-fix-declined",
       allowRetry: false,
     });
@@ -344,7 +352,7 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
 }
 
 /**
- * Sends a `fixing` ticket's review findings to the T3 worker thread that owns
+ * Sends a `fixing` ticket's findings (review, CI or rebase) to the T3 worker thread that owns
  * it. The thread fixes them on the same branch and pushes; the ticket returns
  * to `pr_open`, and the next merge gate re-runs the reviewers that asked.
  */
@@ -390,8 +398,8 @@ export async function runReviewFix({ store, ticket, issue, config, tracker, deps
       config,
       tracker,
       reason: outcome.spawnError
-        ? `Review fix round ${ticket.fixRound} failed to start: ${outcome.spawnError}`
-        : `Review fix round ${ticket.fixRound} ended with code ${outcome.exitCode}${threadError}`,
+        ? `Fix round ${ticket.fixRound} failed to start: ${outcome.spawnError}`
+        : `Fix round ${ticket.fixRound} ended with code ${outcome.exitCode}${threadError}`,
       failedCheck: "review-fix",
       allowRetry: false,
     });
@@ -400,7 +408,7 @@ export async function runReviewFix({ store, ticket, issue, config, tracker, deps
 }
 
 /**
- * Sends an escalated ticket's stored review findings back to its T3 worker
+ * Sends an escalated ticket's stored findings back to its T3 worker
  * thread (`resume --fix`), with a fresh budget of fix rounds. Throws when the
  * ticket has no worker thread or no findings to send.
  */
@@ -415,7 +423,7 @@ export function resumeFixLoop({ store, ticketId, config }) {
   }
   if (!ticket.prNumber && !ticket.prUrl) throw new Error(`Ticket ${ticketId} has no PR to fix`);
   if (!ticket.reviewFindings?.length) {
-    throw new Error(`Ticket ${ticketId} has no stored review findings (it escalated for: ${ticket.lastFailedCheck || "unknown"})`);
+    throw new Error(`Ticket ${ticketId} has no stored findings (it escalated for: ${ticket.lastFailedCheck || "unknown"})`);
   }
   return store.transitionTicket(ticketId, "fixing", { pid: null, fixRound: 1, lastError: null, lastFailedCheck: null });
 }
@@ -510,7 +518,8 @@ export async function tickOnce({
   if (jobs && !dryRun) {
     return dispatchCycle({ store, tracker, config, maxRetries, deps, jobs });
   }
-  const recovered = store.reconcileStaleRuns();
+  // A dry run (`plan`) may run beside a live loop, so it changes no ticket.
+  const recovered = dryRun ? [] : store.reconcileStaleRuns();
   const meta = store.readMeta();
   const issues = await tracker.fetchIssues();
   const issueById = new Map(issues.map((i) => [i.id, i]));
@@ -566,7 +575,7 @@ export async function tickOnce({
     };
   }
 
-  // Review fixes go to the worker threads that own their tickets, alongside new workers.
+  // Fix rounds go to the worker threads that own their tickets, alongside new workers.
   const fixResults = store
     .listTickets()
     .filter((t) => t.status === "fixing" && !t.pid)
@@ -629,7 +638,7 @@ export async function tickOnce({
  * its result on its ticket; the next cycle sees it.
  */
 async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs }) {
-  const recovered = store.reconcileStaleRuns();
+  const recovered = store.reconcileStaleRuns({ owned: new Set(jobs.running.keys()) });
   const meta = store.readMeta();
   const issues = await tracker.fetchIssues();
   const issueById = new Map(issues.map((i) => [i.id, i]));

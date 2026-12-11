@@ -40,7 +40,7 @@ Options:
   --review-harness <name>  Override PR review gate harness (antigravity|claude|codex|t3|none)
   --review-model <name>    Override PR review gate model for this run
   --retry <id>             Requeue a needs_human ticket when resuming (fresh worker)
-  --fix <id>               Send a needs_human ticket's review findings back to its T3 worker thread
+  --fix <id>               Send a needs_human ticket's stored findings back to its T3 worker thread
   --dry-run              Show planned actions without launching workers or merging
   --json                 Emit machine-readable JSON output
   --help                 Show this help
@@ -188,7 +188,7 @@ export async function main(argv) {
   const store = new QueueStore(stateDir, effective.repoRoot);
 
   if (command === "status" || command === "brief") {
-    store.reconcileStaleRuns();
+    // Read-only: a running loop owns its tickets, so only the loop reconciles them.
     const report = buildStatusReport({ store, config });
     if (opts.json) console.log(JSON.stringify(report, null, 2));
     else console.log(formatMorningBrief(report));
@@ -230,7 +230,7 @@ export async function main(argv) {
     else {
       console.log(`Queue resumed for ${effective.repoRoot}.`);
       if (retried) console.log(`Requeued ${retried.id} for retry.`);
-      if (fixing) console.log(`Sent ${fixing.id}'s review findings back to its worker thread (fix round 1).`);
+      if (fixing) console.log(`Sent ${fixing.id}'s findings back to its worker thread (fix round 1).`);
     }
     return 0;
   }

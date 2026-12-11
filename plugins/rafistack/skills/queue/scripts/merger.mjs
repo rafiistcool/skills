@@ -35,6 +35,7 @@ export function classifyChecks(rollup = []) {
   const pending = [];
   let passed = 0;
 
+  const failingLinks = [];
   for (const item of rollup || []) {
     const name = item.name || item.context || "unnamed-check";
     const conclusion = String(item.conclusion || item.state || "").toUpperCase();
@@ -42,6 +43,7 @@ export function classifyChecks(rollup = []) {
 
     if (FAILING_CONCLUSIONS.has(conclusion)) {
       failing.push(name);
+      failingLinks.push({ name, url: item.detailsUrl || item.targetUrl || null });
     } else if (PENDING_STATUSES.has(status) || PENDING_STATUSES.has(conclusion) || (!conclusion && status !== "COMPLETED")) {
       pending.push(name);
     } else {
@@ -49,7 +51,7 @@ export function classifyChecks(rollup = []) {
     }
   }
 
-  return { failing, pending, passed };
+  return { failing, failingLinks, pending, passed };
 }
 
 /**
@@ -81,8 +83,10 @@ export function evaluateMergeGate({ pr, mergeLevel = "B" }) {
   if (checks.failing.length > 0) {
     return {
       action: "fail",
+      kind: "ci",
       reason: `CI checks failed: ${checks.failing.join(", ")}`,
       failedCheck: checks.failing[0],
+      failingChecks: checks.failingLinks,
     };
   }
 
@@ -491,12 +495,13 @@ export async function processPrSerial({
         commands: config.commands,
       });
       if (!rebased.ok) {
-        return await handleFailure({
+        return await sendBackToWorker({
           store,
           ticket: store.readTicket(ticket.id),
           issue,
           config,
           tracker,
+          findings: [rebaseFinding({ rebased, baseRef, branch: ticket.branch })],
           reason: rebased.detail,
           failedCheck: rebased.failedCheck,
         });
@@ -575,6 +580,18 @@ export async function processPrSerial({
       return { status: "merged", ticket: updated };
     }
 
+    if (decision.kind === "ci") {
+      return await sendBackToWorker({
+        store,
+        ticket,
+        issue,
+        config,
+        tracker,
+        findings: [ciFinding({ decision, pr })],
+        reason: decision.reason,
+        failedCheck: decision.failedCheck,
+      });
+    }
     return await handleFailure({
       store,
       ticket,
@@ -589,57 +606,99 @@ export async function processPrSerial({
   }
 }
 
+/** What a worker thread needs to fix a red CI run on its PR. */
+function ciFinding({ decision, pr }) {
+  const lines = (decision.failingChecks || []).map((c) => `- ${c.name}${c.url ? `: ${c.url}` : ""}`);
+  return {
+    source: "ci",
+    label: "CI",
+    details: [
+      `These checks failed on PR #${pr?.number || "unknown"} at \`${String(pr?.headRefOid || "").slice(0, 12)}\`:`,
+      ...lines,
+      "Read each failed job's log (`gh run view --job <job-id> --log-failed`), find the cause, and fix it with a test where it is a bug.",
+      "When the failure does not come from this PR (a flaky test, a broken base branch), change no code for it: say so with the evidence and end your reply with `REVIEW_FIX=DECLINED`.",
+    ].join("\n"),
+  };
+}
+
+/** What a worker thread needs to rebase its branch when the queue's own rebase failed. */
+function rebaseFinding({ rebased, baseRef, branch }) {
+  const conflicted = rebased.failedCheck === "git-rebase";
+  return {
+    source: "rebase",
+    label: conflicted ? `Rebase onto ${baseRef}` : `Checks after rebasing onto ${baseRef}`,
+    details: [
+      rebased.detail,
+      conflicted
+        ? `Fetch, rebase \`${branch}\` onto \`${baseRef}\` and resolve the conflicts so both sides keep their intent. Run the checks, then push with \`--force-with-lease\`.`
+        : `The queue rebased \`${branch}\` onto \`${baseRef}\` without conflicts, but this check then failed. Rebase the same way, fix the failure, run the checks, then push with \`--force-with-lease\`.`,
+    ].join("\n"),
+  };
+}
+
 /**
- * Sends the review findings back to the worker thread that owns the ticket
- * (status `fixing`; the runner dispatches it), or escalates once the fix
- * rounds are used up or the worker is no T3 thread.
+ * Sends findings (from reviewers, a red CI run, or a failed rebase) back to the
+ * T3 worker thread that owns the ticket (status `fixing`; the runner dispatches
+ * it), sharing one budget of fix rounds. Without a worker thread, or once the
+ * rounds are used up, the ticket escalates with its findings kept for
+ * `resume --fix`. `rereview` names the reviewers who re-check the next head;
+ * CI and rebase findings keep the reviewers still owed a re-review.
  */
-async function handleChangesRequested({ store, ticket, issue, config, tracker, reviewResult, deps }) {
+async function sendBackToWorker({ store, ticket, issue, config, tracker, findings, rereview = ticket.rereview || [], reason, failedCheck }) {
   const round = (ticket.fixRound || 0) + 1;
   const limit = maxFixRounds(config);
   const usesThread = config.queue?.harness === "t3" && Boolean(ticket.threadId);
+  const kept = { reviewFindings: findings, rereview };
   if (usesThread && round <= limit) {
     const updated = store.transitionTicket(ticket.id, "fixing", {
       pid: null,
       fixRound: round,
-      reviewFindings: reviewResult.changesRequested.map(({ label, details }) => ({ label, details })),
-      rereview: reviewResult.changesRequested.map(({ reviewerIndex, label, threadId, worktreePath }) => ({
-        reviewerIndex,
-        label,
-        threadId,
-        worktreePath,
-      })),
-      lastError: reviewResult.reason,
-      lastFailedCheck: reviewResult.failedCheck,
+      ...kept,
+      lastError: reason,
+      lastFailedCheck: failedCheck,
     });
     return { status: "fixing", ticket: updated };
   }
-
-  const removeWorkspace = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
-  for (const c of reviewResult.changesRequested) {
-    if (c.worktreePath) removeWorkspace({ repoRoot: store.repoRoot, worktreePath: c.worktreePath });
-  }
-  // Keep the findings and reviewer threads, so `resume --fix` can send them to
-  // the worker thread later; the re-review re-creates a removed worktree.
-  ticket = store.transitionTicket(ticket.id, ticket.status, {
-    reviewFindings: reviewResult.changesRequested.map(({ label, details }) => ({ label, details })),
-    rereview: reviewResult.changesRequested.map(({ reviewerIndex, label, threadId, worktreePath }) => ({
-      reviewerIndex,
-      label,
-      threadId,
-      worktreePath,
-    })),
-  });
+  ticket = store.transitionTicket(ticket.id, ticket.status, kept);
   return await handleFailure({
     store,
     ticket,
     issue,
     config,
     tracker,
-    reason: usesThread ? `Still changes requested after ${limit} fix round(s): ${reviewResult.reason}` : reviewResult.reason,
-    failedCheck: reviewResult.failedCheck,
+    reason: usesThread ? `Still failing after ${limit} fix round(s): ${reason}` : reason,
+    failedCheck,
     // A fresh worker would not know the PR or the findings, so a T3 ticket escalates instead.
     allowRetry: !usesThread,
+  });
+}
+
+/** Reviewer findings go to the worker thread; reviewers that asked keep their worktree for the re-review. */
+async function handleChangesRequested({ store, ticket, issue, config, tracker, reviewResult, deps }) {
+  const round = (ticket.fixRound || 0) + 1;
+  const usesThread = config.queue?.harness === "t3" && Boolean(ticket.threadId);
+  if (!usesThread || round > maxFixRounds(config)) {
+    // Escalating: the re-review re-creates a removed worktree after `resume --fix`.
+    const removeWorkspace = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
+    for (const c of reviewResult.changesRequested) {
+      if (c.worktreePath) removeWorkspace({ repoRoot: store.repoRoot, worktreePath: c.worktreePath });
+    }
+  }
+  return await sendBackToWorker({
+    store,
+    ticket,
+    issue,
+    config,
+    tracker,
+    findings: reviewResult.changesRequested.map(({ label, details }) => ({ source: "review", label, details })),
+    rereview: reviewResult.changesRequested.map(({ reviewerIndex, label, threadId, worktreePath }) => ({
+      reviewerIndex,
+      label,
+      threadId,
+      worktreePath,
+    })),
+    reason: reviewResult.reason,
+    failedCheck: reviewResult.failedCheck,
   });
 }
 

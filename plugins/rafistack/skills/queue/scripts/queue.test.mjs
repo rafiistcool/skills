@@ -12,6 +12,8 @@ import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
 import { createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
 import {
+  buildRereviewPrompt,
+  buildReviewPrompt,
   buildRuntimeInvocation,
   buildWorkerPrompt,
   extractPrUrl,
@@ -869,7 +871,7 @@ test("a review that requests changes goes back to the worker thread, and only th
     // Both reviewers ran on sha-1; the worker thread got the Gemini finding.
     assert.equal(fixes.length, 1);
     assert.equal(fixes[0].threadId, "mcp:worker");
-    assert.match(fixes[0].prompt, /Review fix round 1\/3/);
+    assert.match(fixes[0].prompt, /Fix round 1\/3/);
     assert.match(fixes[0].prompt, /hide the section on a 404/);
     // Only the reviewer that requested changes ran again, in its own thread on the fixed head.
     assert.deepEqual(
@@ -938,7 +940,7 @@ test("the review fix loop escalates after maxFixRounds and when the worker decli
     assert.deepEqual(removed, ["/t3/wt/r"], "an escalated reviewer's kept worktree is removed");
     // The findings stay on the ticket, so `resume --fix` can send them to the worker thread.
     const escalatedTicket = store.readTicket("ENG-4");
-    assert.deepEqual(escalatedTicket.reviewFindings, [{ label: "t3", details: "- still broken" }]);
+    assert.deepEqual(escalatedTicket.reviewFindings, [{ source: "review", label: "t3", details: "- still broken" }]);
     assert.equal(escalatedTicket.rereview[0].threadId, "mcp:r");
     const resumed = resumeFixLoop({ store, ticketId: "ENG-4", config });
     assert.equal(resumed.status, "fixing");
@@ -968,7 +970,7 @@ test("the review fix loop escalates after maxFixRounds and when the worker decli
     store.createTicket({ id: "ENG-6", specId: null, title: "CI failed", maxRetries: 1 });
     store.transitionTicket("ENG-6", "running", { attempt: 1, threadId: "mcp:w6" });
     store.transitionTicket("ENG-6", "needs_human", { prNumber: 6, lastFailedCheck: "ci" });
-    assert.throws(() => resumeFixLoop({ store, ticketId: "ENG-6", config }), /no stored review findings \(it escalated for: ci\)/);
+    assert.throws(() => resumeFixLoop({ store, ticketId: "ENG-6", config }), /no stored findings \(it escalated for: ci\)/);
     assert.equal(store.readTicket("ENG-5").lastFailedCheck, "review-fix-declined");
     assert.deepEqual(escalated, ["ENG-4", "ENG-5"]);
   } finally {
@@ -1176,4 +1178,221 @@ test("the review gate starts all reviewers at once", { timeout: 5000 }, async ()
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function fixLoopFixture({ prefix, rollupFor, mergeStateFor = () => "CLEAN", fixRound = 0, maxFixRounds = 3 }) {
+  const dir = makeTempDir(prefix);
+  const store = new QueueStore(join(dir, "state"), dir);
+  store.createTicket({ id: "ENG-5", specId: null, title: "Auth", maxRetries: 2, branch: "feature/eng-5-auth" });
+  store.transitionTicket("ENG-5", "running", { attempt: 1, threadId: "mcp:worker", threadLink: "https://app.t3.codes/t/w" });
+  store.transitionTicket("ENG-5", "pr_open", { prUrl: "https://github.com/acme/repo/pull/5", prNumber: 5, fixRound });
+  const config = makeConfig({
+    queue: {
+      harness: "t3",
+      defaultMergeLevel: "B",
+      review: { mode: "cross-provider", maxFixRounds, reviewers: [{ harness: "t3", model: "claudeAgent/claude-opus-5-5" }] },
+    },
+  });
+  const state = { head: "sha-1", fixes: [], merged: [], escalated: [] };
+  const deps = {
+    detectDefaultBranch: () => "v0.17",
+    resolveBaseRef: () => "origin/v0.17",
+    lookupPrByBranch: () => null,
+    cleanupWorktree: () => {},
+    removeWorktreeAndBranch: () => {},
+    refreshReviewCheckout: () => {},
+    fetchPrStatus: () => ({
+      number: 5,
+      url: "https://github.com/acme/repo/pull/5",
+      state: "OPEN",
+      isDraft: false,
+      mergeable: mergeStateFor(state.head) === "DIRTY" ? "CONFLICTING" : "MERGEABLE",
+      mergeStateStatus: mergeStateFor(state.head),
+      reviewDecision: "",
+      headRefOid: state.head,
+      statusCheckRollup: rollupFor(state.head),
+    }),
+    spawnReviewerProcess: () => ({
+      pid: 7,
+      done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null, thread: { id: "mcp:rev", worktreePath: "/t3/wt/rev" } }),
+      readLog: () => "REVIEW_VERDICT=APPROVE",
+    }),
+    spawnWorkerProcess: (args) => {
+      state.fixes.push(args);
+      state.head = "sha-2";
+      return {
+        pid: 8,
+        done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null, thread: { id: args.threadId } }),
+        readLog: () => "Fixed.\nPR_URL=https://github.com/acme/repo/pull/5",
+      };
+    },
+    mergePrByHead: (args) => state.merged.push(args.headSha),
+  };
+  const tracker = {
+    fetchIssues: async () => [],
+    markMerged: async () => {},
+    markNeedsHuman: async (issue) => state.escalated.push(issue),
+  };
+  const tickUntilSettled = async () => {
+    for (let i = 0; i < 6; i++) {
+      await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+      const status = store.readTicket("ENG-5").status;
+      if (status === "merged" || status === "needs_human") return status;
+    }
+    return store.readTicket("ENG-5").status;
+  };
+  return { dir, store, config, deps, state, tickUntilSettled };
+}
+
+const GREEN = [{ name: "ci-ok", status: "COMPLETED", conclusion: "SUCCESS" }];
+
+test("a red CI run on a T3 ticket goes back to its worker thread as a fix round, without spending an attempt", async () => {
+  const f = fixLoopFixture({
+    prefix: "rafistack-q-ci-fix-",
+    rollupFor: (head) =>
+      head === "sha-1"
+        ? [
+            { name: "Frontend", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/acme/repo/actions/runs/1/job/2" },
+            { name: "Rust tests", status: "IN_PROGRESS", conclusion: "" },
+          ]
+        : GREEN,
+  });
+  try {
+    assert.equal(await f.tickUntilSettled(), "merged");
+    assert.equal(f.state.fixes.length, 1);
+    assert.equal(f.state.fixes[0].threadId, "mcp:worker");
+    assert.match(f.state.fixes[0].prompt, /### CI/);
+    assert.match(f.state.fixes[0].prompt, /Frontend: https:\/\/github\.com\/acme\/repo\/actions\/runs\/1\/job\/2/);
+    assert.equal(f.store.readTicket("ENG-5").attempt, 1);
+    assert.deepEqual(f.state.merged, ["sha-2"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a rebase the queue cannot finish goes back to the worker thread to resolve", async () => {
+  const f = fixLoopFixture({
+    prefix: "rafistack-q-rebase-fix-",
+    rollupFor: () => GREEN,
+    mergeStateFor: (head) => (head === "sha-1" ? "DIRTY" : "CLEAN"),
+  });
+  f.deps.rebaseAndPushWorktree = () => ({
+    ok: false,
+    failedCheck: "git-rebase",
+    detail: "Rebase onto origin/v0.17 conflicted: could not apply fde0a2dd",
+  });
+  try {
+    assert.equal(await f.tickUntilSettled(), "merged");
+    assert.equal(f.state.fixes.length, 1);
+    assert.match(f.state.fixes[0].prompt, /### Rebase onto origin\/v0\.17/);
+    assert.match(f.state.fixes[0].prompt, /could not apply fde0a2dd/);
+    assert.match(f.state.fixes[0].prompt, /--force-with-lease/);
+    assert.equal(f.store.readTicket("ENG-5").attempt, 1);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("CI and review fix rounds share one budget, and a used-up budget escalates with the CI findings kept", async () => {
+  const f = fixLoopFixture({
+    prefix: "rafistack-q-ci-budget-",
+    rollupFor: () => [{ name: "Frontend", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci/job/9" }],
+    fixRound: 1,
+    maxFixRounds: 1,
+  });
+  try {
+    assert.equal(await f.tickUntilSettled(), "needs_human");
+    const ticket = f.store.readTicket("ENG-5");
+    assert.equal(f.state.fixes.length, 0);
+    assert.equal(ticket.attempt, 1, "a T3 ticket escalates instead of starting a fresh worker");
+    assert.equal(ticket.reviewFindings[0].source, "ci");
+    assert.match(ticket.reviewFindings[0].details, /https:\/\/ci\/job\/9/);
+    assert.match(ticket.lastError, /Still failing after 1 fix round/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a started T3 worker that no queue loop owns is handed to the thread poller", async () => {
+  const dir = makeTempDir("rafistack-q-orphan-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-6", specId: null, title: "Orphan", maxRetries: 2 });
+    // A worker process that still runs (this test's own pid), started by a loop that died.
+    store.transitionTicket("ENG-6", "running", { attempt: 1, pid: process.pid, threadId: "mcp:orphan" });
+    store.createTicket({ id: "ENG-7", specId: null, title: "Queued fix", maxRetries: 2 });
+    store.transitionTicket("ENG-7", "running", { attempt: 1, threadId: "mcp:7" });
+    store.transitionTicket("ENG-7", "pr_open", { prNumber: 7 });
+    store.transitionTicket("ENG-7", "fixing", { pid: null, fixRound: 1 });
+
+    const config = makeConfig({ queue: { harness: "t3" } });
+    const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+    const deps = { detectDefaultBranch: () => "main", resolveBaseRef: () => "origin/main" };
+    // `plan` runs beside a live loop, so its dry run changes no ticket.
+    await tickOnce({ store, tracker, config, dryRun: true, deps });
+    assert.equal(store.readTicket("ENG-6").status, "running");
+
+    // The loop that still runs the job keeps it.
+    store.reconcileStaleRuns({ owned: new Set(["ENG-6"]) });
+    assert.equal(store.readTicket("ENG-6").status, "running");
+
+    store.reconcileStaleRuns({ owned: new Set() });
+    assert.equal(store.readTicket("ENG-6").status, "waiting");
+    assert.equal(store.readTicket("ENG-6").threadId, "mcp:orphan");
+    assert.equal(store.readTicket("ENG-7").status, "fixing", "a fix round not yet started stays queued");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a T3 worker's thread id is stored while the worker still runs", async () => {
+  const dir = makeTempDir("rafistack-q-early-thread-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({ queue: { harness: "t3", maxConcurrentSpecs: 3, maxConcurrentTickets: 5 } });
+    const issues = [
+      { id: "ENG-8", specId: null, title: "Slow", labels: ["ready-for-agent"], blockedBy: [], priority: 1, createdAt: "2026-01-01" },
+    ];
+    let finishWorker;
+    const workerDone = new Promise((resolveDone) => {
+      finishWorker = resolveDone;
+    });
+    const deps = {
+      detectDefaultBranch: () => "main",
+      resolveBaseRef: () => "origin/main",
+      removeWorktreeAndBranch: () => {},
+      lookupPrByBranch: () => null,
+      spawnWorkerProcess: () => ({
+        pid: process.pid,
+        threadStarted: Promise.resolve({ threadId: "mcp:early", link: "https://app.t3.codes/t/early" }),
+        done: workerDone.then(() => ({ exitCode: 0, signal: null, spawnError: null, thread: { id: "mcp:early" } })),
+        readLog: () => "PR_URL=https://github.com/acme/repo/pull/8",
+      }),
+    };
+    const tracker = { fetchIssues: async () => issues, markMerged: async () => {}, markNeedsHuman: async () => {} };
+    const jobs = createJobs();
+
+    await tickOnce({ store, tracker, config, deps, jobs });
+    await new Promise((r) => setImmediate(r));
+    const running = store.readTicket("ENG-8");
+    assert.equal(running.status, "running");
+    assert.equal(running.threadId, "mcp:early");
+    assert.equal(running.threadLink, "https://app.t3.codes/t/early");
+
+    finishWorker();
+    await settleJobs(jobs);
+    assert.equal(store.readTicket("ENG-8").status, "pr_open");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T3 reviewers settle their own thread, and the worker prompt names no merge level", () => {
+  const ticket = { id: "ENG-9", title: "x", prNumber: 9 };
+  const settle = /t3_thread_organize` with action `settle`/;
+  assert.match(buildReviewPrompt({ ticket, baseRef: "origin/main", pr: { number: 9 }, reviewer: { harness: "t3" } }), settle);
+  assert.doesNotMatch(buildReviewPrompt({ ticket, baseRef: "origin/main", pr: { number: 9 }, reviewer: { harness: "claude" } }), settle);
+  assert.match(buildRereviewPrompt({ ticket, baseRef: "origin/main", pr: { number: 9 } }), settle);
+  const worker = buildWorkerPrompt({ issue: { id: "ENG-9", title: "x" }, branch: "b", config: makeConfig({ queue: { defaultMergeLevel: "B" } }), attempt: 1 });
+  assert.doesNotMatch(worker, /Merge Level A/);
 });

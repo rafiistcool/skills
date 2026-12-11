@@ -40,9 +40,9 @@ const ALLOWED_TRANSITIONS = Object.freeze({
   // The worker thread fixes the review gate's findings on the same branch.
   fixing: new Set(["pr_open", "waiting", "needs_human"]),
   ready_for_human: new Set(["merging", "merged", "needs_human"]),
-  merging: new Set(["merged", "pr_open", "retrying", "needs_human"]),
+  merging: new Set(["fixing", "merged", "pr_open", "retrying", "needs_human"]),
   merged: new Set([]),
-  // `resume --fix` sends an escalated ticket's review findings back to its worker thread.
+  // `resume --fix` sends an escalated ticket's findings back to its worker thread.
   needs_human: new Set(["queued", "retrying", "fixing"]),
 });
 
@@ -235,7 +235,7 @@ export class QueueStore {
       logPath: null,
       threadId: null,
       threadLink: null,
-      // Review fix loop: rounds sent to the worker thread, the findings of the
+      // Fix loop: rounds sent to the worker thread, the findings of the
       // last round, and the reviewers that must re-review the fixed head.
       fixRound: 0,
       reviewFindings: null,
@@ -266,15 +266,22 @@ export class QueueStore {
     });
   }
 
-  reconcileStaleRuns() {
+  /**
+   * Recovers tickets whose process this queue loop no longer tracks. `owned`
+   * holds the ticket ids whose jobs the calling loop still runs. A T3 thread
+   * outlives the queue process, so a started worker or fix round that no job
+   * owns goes to `waiting`, where the loop polls its thread.
+   */
+  reconcileStaleRuns({ owned = new Set() } = {}) {
     const recovered = [];
     for (const ticket of this.listTickets()) {
-      if (ticket.status === "fixing" && ticket.pid && !isProcessAlive(ticket.pid)) {
-        // The T3 worker thread outlives the queue process, so keep polling it.
+      const started = (ticket.status === "running" || ticket.status === "fixing") && ticket.pid;
+      if (started && ticket.threadId && !owned.has(ticket.id)) {
+        const what = ticket.status === "fixing" ? `fix round ${ticket.fixRound}` : `attempt ${ticket.attempt}`;
         recovered.push(
           this.transitionTicket(ticket.id, "waiting", {
             pid: null,
-            lastError: `Lost the queue process during fix round ${ticket.fixRound}; polling the worker thread`,
+            lastError: `No queue process tracks ${what}; polling the worker thread`,
             lastFailedCheck: "worker-process",
           }),
         );

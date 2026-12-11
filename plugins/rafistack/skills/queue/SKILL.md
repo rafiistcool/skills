@@ -44,7 +44,7 @@ Map the user's request to one of these CLI subcommands:
   ```bash
   node <queue-skill-dir>/scripts/cli.mjs resume --repo <repo-root> [--retry <ticket-id> | --fix <ticket-id>]
   ```
-  `--retry` starts the ticket over with a fresh worker. `--fix` sends an escalated ticket's stored review findings back to its T3 worker thread for another set of fix rounds, and puts the ready label back in the tracker.
+  `--retry` starts the ticket over with a fresh worker. `--fix` sends an escalated ticket's stored findings (from reviewers, CI or a rebase) back to its T3 worker thread for another set of fix rounds, and puts the ready label back in the tracker.
 
 ## Workers as T3 Code threads (`t3` harness)
 
@@ -60,22 +60,25 @@ With `--harness t3` (or `queue.harness: "t3"` in `.agents/toolkit.local.json`), 
 
 All reviewers in `queue.review.reviewers` start at the same time on the PR's head, and their verdicts are judged together: a question from any reviewer escalates, a failed reviewer fails the gate, and otherwise every finding goes into one fix round.
 
-## Review fix loop (`t3` harness)
+## Fix loop (`t3` harness)
 
-When a reviewer requests changes, the ticket moves to `fixing` instead of escalating:
+When a reviewer requests changes, CI fails on the PR, or the queue's rebase onto the base branch conflicts, the ticket moves to `fixing` instead of costing a worker attempt:
 
-1. The queue sends every reviewer's findings to the worker thread that owns the ticket (`t3 thread send --wait`). The worker fixes them on the same branch and pushes. It opens no new PR.
+1. The queue sends the findings to the worker thread that owns the ticket (`t3 thread send --wait`): each reviewer's findings, the failing CI checks with their job links, or the rebase conflict. The worker fixes them on the same branch and pushes. It opens no new PR.
 2. The ticket returns to `pr_open`. Once CI is green again, only the reviewers that requested changes review the new head. A `t3` reviewer does it in its own thread, with its kept worktree moved to the new head. Reviewers that approved keep their approval.
-3. After `queue.review.maxFixRounds` rounds (default 3) with changes still requested, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding, the ticket escalates to `needs-human`.
+3. Reviews, CI and rebases share one budget of `queue.review.maxFixRounds` rounds (default 3). When it is used up, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding (or a CI failure does not come from its PR), the ticket escalates to `needs-human` with its findings kept for `resume --fix`.
 
-`brief` shows the round as `fix round <n>/<max>`. Other worker harnesses keep the old behavior: changes requested costs a worker attempt.
+`brief` shows the round as `fix round <n>/<max>`. Other worker harnesses keep the old behavior: a failure costs a worker attempt.
+
+A `t3` reviewer settles its own thread when its verdict is written, so finished reviews leave the T3 sidebar. A re-review message brings the thread back until that review is done.
 
 ## How the loop runs
 
-`start` without `--once` checks every `--poll-seconds` (default 30). Each cycle answers polled T3 threads, then dispatches merge gates, review fix rounds and new workers as jobs and returns without waiting for them. A slow worker or reviewer therefore never holds up another ticket's merge. Merge gates still run one at a time. `start --once` keeps waiting for everything it started.
+`start` without `--once` checks every `--poll-seconds` (default 30). Each cycle answers polled T3 threads, then dispatches merge gates, fix rounds and new workers as jobs and returns without waiting for them. A slow worker or reviewer therefore never holds up another ticket's merge. Merge gates still run one at a time. `start --once` keeps waiting for everything it started.
 
 - Stop gracefully with `pause`: no new workers start, running ones finish, and their PRs still go through the merge gate. Then `resume`.
 - Ctrl-C (or SIGTERM) stops the loop after the current cycle. Workers run in their own process group, so they keep running, and the loop waits for them before it exits.
+- A loop that dies without that wait loses nothing on the `t3` harness. The queue stores each worker's thread id as soon as the thread exists, and the next `start` hands every started worker or fix round it does not run itself to the thread poller, which picks up the result when the thread finishes. Run one loop per repository at a time; `plan` and `brief` change no ticket, so they are safe beside a running loop.
 
 ## Operating rules
 
