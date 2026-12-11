@@ -29,6 +29,8 @@ const FAILING_CONCLUSIONS = new Set([
 ]);
 
 const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "EXPECTED", "REQUESTED"]);
+// GitHub sometimes leaves a job of a finished run "in progress" with its conclusion already set; the conclusion wins.
+const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 
 export function classifyChecks(rollup = []) {
   const failing = [];
@@ -44,7 +46,10 @@ export function classifyChecks(rollup = []) {
     if (FAILING_CONCLUSIONS.has(conclusion)) {
       failing.push(name);
       failingLinks.push({ name, url: item.detailsUrl || item.targetUrl || null });
-    } else if (PENDING_STATUSES.has(status) || PENDING_STATUSES.has(conclusion) || (!conclusion && status !== "COMPLETED")) {
+    } else if (
+      !PASSING_CONCLUSIONS.has(conclusion) &&
+      (PENDING_STATUSES.has(status) || PENDING_STATUSES.has(conclusion) || (!conclusion && status !== "COMPLETED"))
+    ) {
       pending.push(name);
     } else {
       passed++;

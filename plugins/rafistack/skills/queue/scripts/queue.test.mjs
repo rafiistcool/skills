@@ -1508,3 +1508,22 @@ test("starting a worker marks its issue started, and a tracker error does not st
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a check that reports a passing conclusion counts as passed even when GitHub still says in progress", () => {
+  const pr = {
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: "",
+    statusCheckRollup: [
+      { name: "ci-ok", status: "COMPLETED", conclusion: "SUCCESS" },
+      // GitHub left this job of a completed run in progress, with its conclusion already set.
+      { name: "Branch rules", status: "IN_PROGRESS", conclusion: "SUCCESS" },
+    ],
+  };
+  assert.notEqual(evaluateMergeGate({ pr, mergeLevel: "B" }).action, "wait");
+
+  const running = { ...pr, statusCheckRollup: [{ name: "Branch rules", status: "IN_PROGRESS", conclusion: "" }] };
+  assert.equal(evaluateMergeGate({ pr: running, mergeLevel: "B" }).action, "wait", "a check without a conclusion still runs");
+});
