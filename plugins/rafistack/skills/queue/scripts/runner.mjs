@@ -19,8 +19,26 @@ import {
   spawnWorkerProcess,
 } from "./worker.mjs";
 
-export function buildStatusReport({ store, config }) {
+/** The loop that `start` recorded, if its process still runs. */
+export function runningLoop(meta) {
+  const loop = meta?.loop;
+  if (!loop?.pid || !loop.queue) return null;
+  try {
+    process.kill(loop.pid, 0);
+    return loop;
+  } catch (error) {
+    return error?.code === "EPERM" ? loop : null;
+  }
+}
+
+/**
+ * While a loop runs, the report shows the settings it runs with, flags
+ * included, not the ones toolkit.json would give a new loop.
+ */
+export function buildStatusReport({ store, config: configured }) {
   const meta = store.readMeta();
+  const loop = runningLoop(meta);
+  const config = loop ? { ...configured, queue: loop.queue } : configured;
   const tickets = store.listTickets();
 
   const grouped = {
@@ -48,6 +66,7 @@ export function buildStatusReport({ store, config }) {
     repoRoot: store.repoRoot,
     stateDir: store.stateDir,
     paused: Boolean(meta.paused),
+    loop: loop ? { pid: loop.pid, startedAt: loop.startedAt } : null,
     limits: {
       maxConcurrentSpecs: config.queue.maxConcurrentSpecs,
       maxConcurrentTickets: config.queue.maxConcurrentTickets,
@@ -87,6 +106,9 @@ export function formatMorningBrief(report) {
   const lines = [
     `rafistack queue (${report.repoRoot})`,
     `State: ${report.paused ? "PAUSED" : "ACTIVE"} | Base: ${report.baseBranch || "auto"} | Merge level: ${report.mergeLevel} | Worker: ${runtimeLabel} | Review gate: ${reviewLabel} | Limits: ${report.limits.maxConcurrentSpecs} spec(s), ${report.limits.maxConcurrentTickets} ticket(s)`,
+    report.loop
+      ? `Loop: running (pid ${report.loop.pid}, since ${report.loop.startedAt}); settings are the loop's own`
+      : "Loop: not running; settings are the ones a new loop would use",
     `Active specs: ${report.activeSpecs.length ? report.activeSpecs.join(", ") : "none"}`,
     `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, fixing=${report.counts.fixing}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
   ];

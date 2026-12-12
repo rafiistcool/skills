@@ -281,6 +281,9 @@ export async function main(argv) {
     process.on("SIGINT", onStop);
     process.on("SIGTERM", onStop);
 
+    // `status` and `brief` show these settings while this process runs.
+    store.writeMeta({ loop: { pid: process.pid, startedAt: new Date().toISOString(), queue: config.queue } });
+
     const pollMs = Math.max(5, Number(opts.pollSeconds) || 30) * 1000;
     // Workers, fix rounds and merge gates run as jobs, so a cycle never waits for one.
     const jobs = createJobs();
@@ -322,6 +325,7 @@ export async function main(argv) {
       console.log(`Waiting for ${jobs.running.size} running job(s) to finish: ${[...jobs.running.keys()].join(", ")}`);
       await settleJobs(jobs);
     }
+    store.writeMeta({ loop: null });
     return 0;
   }
 

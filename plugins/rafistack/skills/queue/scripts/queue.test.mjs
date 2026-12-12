@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -290,6 +290,36 @@ test("tickOnce runs parallel workers on Level A, merges serially on Level B, and
     const r3 = await tickOnce({ store, tracker, config, maxRetries: 2, deps });
     assert.equal(r3.paused, true);
     assert.equal(r3.workerResults.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("status shows a running loop's own settings, and the configured ones without a loop", () => {
+  const dir = makeTempDir("rafistack-queue-loop-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({ queue: { maxConcurrentSpecs: 3, maxConcurrentTickets: 5 } });
+    const loopQueue = {
+      ...config.queue,
+      maxConcurrentSpecs: 8,
+      maxConcurrentTickets: 10,
+      review: { mode: "single", reviewers: [{ harness: "claude", model: "opus", effort: "high" }] },
+    };
+
+    store.writeMeta({ loop: { pid: process.pid, startedAt: "2026-12-12T14:54:00.000Z", queue: loopQueue } });
+    const running = buildStatusReport({ store, config });
+    assert.deepEqual(running.limits, { maxConcurrentSpecs: 8, maxConcurrentTickets: 10 });
+    assert.deepEqual(running.review.reviewers.map((r) => r.harness), ["claude"]);
+    assert.match(formatMorningBrief(running), new RegExp(`Loop: running \\(pid ${process.pid}`));
+
+    // A loop that died without clearing its record no longer counts.
+    const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+    store.writeMeta({ loop: { pid: deadPid, startedAt: "2026-12-12T14:54:00.000Z", queue: loopQueue } });
+    const dead = buildStatusReport({ store, config });
+    assert.deepEqual(dead.limits, { maxConcurrentSpecs: 3, maxConcurrentTickets: 5 });
+    assert.equal(dead.loop, null);
+    assert.match(formatMorningBrief(dead), /Loop: not running/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
