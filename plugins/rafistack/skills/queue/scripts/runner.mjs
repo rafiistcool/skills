@@ -471,11 +471,18 @@ const THREAD_STILL_OPEN = new Set(["waiting", "running"]);
 async function reconcileWaitingThreads({ store, issueById, config, tracker, deps }) {
   const readThread = deps.readT3Thread || readT3Thread;
   const findPr = deps.lookupPrByBranch || lookupPrByBranch;
+  const findWorktree = deps.findWorktreeForBranch || findWorktreeForBranch;
   const results = [];
   for (const ticket of store.listTickets().filter((t) => t.status === "waiting")) {
     const thread = readThread({ threadId: ticket.threadId, repoRoot: store.repoRoot });
     const issue = issueById.get(ticket.id) || null;
     if (thread.status === "completed") {
+      // A worker picked up after a queue restart never passed runSingleWorker's
+      // exit, which records the T3 worktree. Without it the ticket keeps the
+      // queue's own path, which T3 never creates, and the merge gate and a
+      // reviewer on another harness would run in a missing directory.
+      const worktreePath = thread.worktreePath || findWorktree({ repoRoot: store.repoRoot, branch: ticket.branch });
+      if (worktreePath) store.transitionTicket(ticket.id, "waiting", { worktreePath });
       const res = await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: thread.reply, findPr });
       results.push({ id: ticket.id, ...res });
     } else if (thread.status && !THREAD_STILL_OPEN.has(thread.status)) {

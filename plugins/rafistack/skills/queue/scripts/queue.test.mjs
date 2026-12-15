@@ -1380,6 +1380,62 @@ test("a started T3 worker that no queue loop owns is handed to the thread poller
   }
 });
 
+test("a T3 worker picked up after a queue restart hands its worktree to the review gate", async () => {
+  const dir = makeTempDir("rafistack-q-adopted-wt-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({
+      queue: { harness: "t3", defaultMergeLevel: "B", review: { mode: "single", reviewers: [{ harness: "claude", model: "opus" }] } },
+    });
+    for (const id of ["ENG-9", "ENG-10"]) {
+      store.createTicket({ id, specId: null, title: "Adopted", maxRetries: 2 });
+      store.transitionTicket(id, "running", { attempt: 1, pid: process.pid, threadId: `mcp:${id}` });
+    }
+    // The loop that started both workers died, so no job owns them.
+    store.reconcileStaleRuns({ owned: new Set() });
+    assert.equal(store.readTicket("ENG-9").status, "waiting");
+    assert.equal(store.readTicket("ENG-9").worktreePath, store.worktreePath("ENG-9"));
+
+    const reviewedIn = [];
+    const threads = {
+      // T3 names the thread's worktree for ENG-9; for ENG-10 git has to find it.
+      "mcp:ENG-9": { status: "completed", worktreePath: "/t3/worktrees/ENG-9", reply: "PR_URL=https://github.com/acme/repo/pull/9" },
+      "mcp:ENG-10": { status: "completed", worktreePath: null, reply: "PR_URL=https://github.com/acme/repo/pull/10" },
+    };
+    const deps = {
+      detectDefaultBranch: () => "main",
+      resolveBaseRef: () => "origin/main",
+      readT3Thread: ({ threadId }) => threads[threadId],
+      findWorktreeForBranch: ({ branch }) => (branch === store.readTicket("ENG-10").branch ? "/t3/worktrees/ENG-10" : null),
+      lookupPrByBranch: () => null,
+      fetchPrStatus: ({ prRef }) => ({
+        number: Number(prRef),
+        url: `https://github.com/acme/repo/pull/${prRef}`,
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: "",
+        headRefOid: `sha-${prRef}`,
+        statusCheckRollup: [{ name: "ci-ok", status: "COMPLETED", conclusion: "SUCCESS" }],
+      }),
+      spawnReviewerProcess: (args) => {
+        reviewedIn.push(args.worktreePath);
+        return { pid: 1, done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null }), readLog: () => "REVIEW_VERDICT=APPROVE" };
+      },
+    };
+    const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+
+    await tickOnce({ store, tracker, config, deps });
+
+    assert.equal(store.readTicket("ENG-9").worktreePath, "/t3/worktrees/ENG-9");
+    assert.equal(store.readTicket("ENG-10").worktreePath, "/t3/worktrees/ENG-10");
+    assert.deepEqual(reviewedIn.sort(), ["/t3/worktrees/ENG-10", "/t3/worktrees/ENG-9"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a T3 worker's thread id is stored while the worker still runs", async () => {
   const dir = makeTempDir("rafistack-q-early-thread-");
   try {
