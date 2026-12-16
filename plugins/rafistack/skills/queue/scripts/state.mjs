@@ -270,11 +270,22 @@ export class QueueStore {
    * Recovers tickets whose process this queue loop no longer tracks. `owned`
    * holds the ticket ids whose jobs the calling loop still runs. A T3 thread
    * outlives the queue process, so a started worker or fix round that no job
-   * owns goes to `waiting`, where the loop polls its thread.
+   * owns goes to `waiting`, where the loop polls its thread. A `merging`
+   * ticket that no job owns and no live merge gate holds goes back to
+   * `pr_open`, since the merge gate only takes `pr_open` tickets.
    */
   reconcileStaleRuns({ owned = new Set() } = {}) {
     const recovered = [];
     for (const ticket of this.listTickets()) {
+      if (ticket.status === "merging" && !owned.has(ticket.id) && !this.mergeLockHeld()) {
+        recovered.push(
+          this.transitionTicket(ticket.id, "pr_open", {
+            lastError: "No queue process finished the merge gate; back to pr_open",
+            lastFailedCheck: "merge-gate",
+          }),
+        );
+        continue;
+      }
       const started = (ticket.status === "running" || ticket.status === "fixing") && ticket.pid;
       if (started && ticket.threadId && !owned.has(ticket.id)) {
         const what = ticket.status === "fixing" ? `fix round ${ticket.fixRound}` : `attempt ${ticket.attempt}`;
@@ -298,6 +309,18 @@ export class QueueStore {
       }
     }
     return recovered;
+  }
+
+  /** Whether a live process holds the merge lock, that is, a merge gate runs right now. */
+  mergeLockHeld() {
+    let lock = null;
+    try {
+      lock = readJsonOrNull(this.mergeLockPath);
+    } catch {
+      // A half-written lock file belongs to a gate that is starting.
+      return true;
+    }
+    return Boolean(lock?.pid && isProcessAlive(lock.pid));
   }
 
   acquireMergeLock() {
