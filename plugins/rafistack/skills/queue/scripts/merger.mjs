@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 
 import {
   buildReviewPrompt,
   buildRereviewPrompt,
   cleanupWorktree,
+  findWorktreeForBranch,
   parseReviewVerdict,
   refreshReviewCheckout,
   removeWorktreeAndBranch,
@@ -491,14 +493,22 @@ export async function processPrSerial({
     }
 
     if (decision.action === "rebase") {
-      store.transitionTicket(ticket.id, "merging", { headSha: pr.headRefOid || ticket.headSha });
-      const rebased = rebase({
-        worktreePath: ticket.worktreePath,
-        branch: ticket.branch,
-        baseRef,
-        config,
-        commands: config.commands,
-      });
+      // A ticket can name a worktree that is gone or never existed; git knows where its branch is checked out.
+      const findWorktree = deps.findWorktreeForBranch || findWorktreeForBranch;
+      const worktreePath = existsSync(ticket.worktreePath)
+        ? ticket.worktreePath
+        : findWorktree({ repoRoot: store.repoRoot, branch: ticket.branch }) || ticket.worktreePath;
+      store.transitionTicket(ticket.id, "merging", { headSha: pr.headRefOid || ticket.headSha, worktreePath });
+      let rebased;
+      try {
+        rebased = rebase({ worktreePath, branch: ticket.branch, baseRef, config, commands: config.commands });
+      } catch (error) {
+        rebased = {
+          ok: false,
+          failedCheck: "queue-rebase",
+          detail: `The queue could not rebase in ${worktreePath}: ${(String(error.stderr || "").trim() || error.message).slice(0, 400)}`,
+        };
+      }
       if (!rebased.ok) {
         return await sendBackToWorker({
           store,
@@ -628,15 +638,15 @@ function ciFinding({ decision, pr }) {
 
 /** What a worker thread needs to rebase its branch when the queue's own rebase failed. */
 function rebaseFinding({ rebased, baseRef, branch }) {
-  const conflicted = rebased.failedCheck === "git-rebase";
+  const checkFailed = rebased.failedCheck !== "git-rebase" && rebased.failedCheck !== "queue-rebase";
   return {
     source: "rebase",
-    label: conflicted ? `Rebase onto ${baseRef}` : `Checks after rebasing onto ${baseRef}`,
+    label: checkFailed ? `Checks after rebasing onto ${baseRef}` : `Rebase onto ${baseRef}`,
     details: [
       rebased.detail,
-      conflicted
-        ? `Fetch, rebase \`${branch}\` onto \`${baseRef}\` and resolve the conflicts so both sides keep their intent. Run the checks, then push with \`--force-with-lease\`.`
-        : `The queue rebased \`${branch}\` onto \`${baseRef}\` without conflicts, but this check then failed. Rebase the same way, fix the failure, run the checks, then push with \`--force-with-lease\`.`,
+      checkFailed
+        ? `The queue rebased \`${branch}\` onto \`${baseRef}\` without conflicts, but this check then failed. Rebase the same way, fix the failure, run the checks, then push with \`--force-with-lease\`.`
+        : `Fetch, rebase \`${branch}\` onto \`${baseRef}\` and resolve any conflicts so both sides keep their intent. Run the checks, then push with \`--force-with-lease\`.`,
     ].join("\n"),
   };
 }

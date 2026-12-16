@@ -110,7 +110,7 @@ export function formatMorningBrief(report) {
       ? `Loop: running (pid ${report.loop.pid}, since ${report.loop.startedAt}); settings are the loop's own`
       : "Loop: not running; settings are the ones a new loop would use",
     `Active specs: ${report.activeSpecs.length ? report.activeSpecs.join(", ") : "none"}`,
-    `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, fixing=${report.counts.fixing}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
+    `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, merging=${report.counts.merging}, fixing=${report.counts.fixing}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
   ];
 
   if (report.tickets.merged.length) {
@@ -165,6 +165,8 @@ export function formatMorningBrief(report) {
       const fix = t.fixRound ? `, fix round ${t.fixRound}/${report.maxFixRounds}` : "";
       lines.push(`- ${t.id} [${t.status}, attempt ${t.attempt}/${t.maxRetries}${fix}]: ${t.title}`);
       if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
+      // A merge gate or job that failed leaves its error here, not only in the loop log.
+      if (t.lastError) lines.push(`  Last error: ${String(t.lastError).split("\n")[0].slice(0, 300)}`);
     }
   }
 
@@ -184,7 +186,6 @@ export async function runSingleWorker({
   const prep = deps.prepareWorktree || prepareWorktree;
   const releaseBranch = deps.removeWorktreeAndBranch || removeWorktreeAndBranch;
   const spawnWorker = deps.spawnWorkerProcess || spawnWorkerProcess;
-  const findPr = deps.lookupPrByBranch || lookupPrByBranch;
 
   let ticket = store.readTicket(issue.id);
   if (!ticket) {
@@ -283,13 +284,9 @@ export async function runSingleWorker({
   const thread = outcome.thread || null;
 
   if (usesT3) {
-    // The merge gate rebases and pushes in this worktree, and the next attempt removes it.
-    const findWorktree = deps.findWorktreeForBranch || findWorktreeForBranch;
-    const worktreePath = thread?.worktreePath || findWorktree({ repoRoot: store.repoRoot, branch: ticket.branch });
     ticket = store.transitionTicket(ticket.id, "running", {
       threadId: thread?.id || null,
       threadLink: thread?.link || null,
-      ...(worktreePath ? { worktreePath } : {}),
     });
   }
 
@@ -317,11 +314,17 @@ export async function runSingleWorker({
     });
   }
 
-  return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: logText, findPr });
+  return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: logText, thread, deps });
 }
 
-/** Moves a finished worker's ticket to `pr_open`, or fails it when no PR exists. */
-async function recordWorkerReply({ store, ticketId, issue, config, tracker, replyText, findPr }) {
+/**
+ * Moves a finished worker's ticket to `pr_open`, or fails it when no PR exists.
+ * Every path that sees a worker finish (its process, a fix round, the thread
+ * poller after a restart) ends here, so here a `t3` ticket learns the worktree
+ * T3 made for it: the merge gate rebases and pushes in it.
+ */
+async function recordWorkerReply({ store, ticketId, issue, config, tracker, replyText, thread = null, deps = {} }) {
+  const findPr = deps.lookupPrByBranch || lookupPrByBranch;
   const ticket = store.readTicket(ticketId);
   if (declinedReviewFix(replyText)) {
     return await handleFailure({
@@ -371,7 +374,13 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
     });
   }
 
+  const findWorktree = deps.findWorktreeForBranch || findWorktreeForBranch;
+  const worktreePath =
+    config.queue?.harness === "t3"
+      ? thread?.worktreePath || findWorktree({ repoRoot: store.repoRoot, branch: ticket.branch })
+      : null;
   const updated = store.transitionTicket(ticket.id, "pr_open", {
+    ...(worktreePath ? { worktreePath } : {}),
     pid: null,
     prUrl,
     prNumber,
@@ -389,7 +398,6 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
  */
 export async function runReviewFix({ store, ticket, issue, config, tracker, deps = {} }) {
   const spawnWorker = deps.spawnWorkerProcess || spawnWorkerProcess;
-  const findPr = deps.lookupPrByBranch || lookupPrByBranch;
   const logPath = store.logPath(ticket.id, `${ticket.attempt}-fix-${ticket.fixRound}`);
   const prompt = buildReviewFixPrompt({
     ticket,
@@ -435,7 +443,7 @@ export async function runReviewFix({ store, ticket, issue, config, tracker, deps
       allowRetry: false,
     });
   }
-  return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: reply, findPr });
+  return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: reply, thread: outcome.thread, deps });
 }
 
 /**
@@ -470,13 +478,12 @@ const THREAD_STILL_OPEN = new Set(["waiting", "running"]);
 
 async function reconcileWaitingThreads({ store, issueById, config, tracker, deps }) {
   const readThread = deps.readT3Thread || readT3Thread;
-  const findPr = deps.lookupPrByBranch || lookupPrByBranch;
   const results = [];
   for (const ticket of store.listTickets().filter((t) => t.status === "waiting")) {
     const thread = readThread({ threadId: ticket.threadId, repoRoot: store.repoRoot });
     const issue = issueById.get(ticket.id) || null;
     if (thread.status === "completed") {
-      const res = await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: thread.reply, findPr });
+      const res = await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: thread.reply, thread, deps });
       results.push({ id: ticket.id, ...res });
     } else if (thread.status && !THREAD_STILL_OPEN.has(thread.status)) {
       const res = await handleFailure({
@@ -511,21 +518,41 @@ export async function settleJobs(jobs) {
   }
 }
 
-function dispatch(jobs, id, run) {
+function dispatch(jobs, store, id, run) {
   const job = Promise.resolve()
     .then(run)
     .catch((error) => {
       jobs.errors.push({ id, error: String(error?.stack || error) });
+      try {
+        recordJobError(store, id, error);
+      } catch {
+        // The loop log above still has the error.
+      }
     })
     .finally(() => jobs.running.delete(id));
   jobs.running.set(id, job);
   return job;
 }
 
-function dispatchMerge(jobs, id, run) {
+/**
+ * Puts a failed job's error on its ticket, where `brief` shows it. The merge
+ * gate only takes `pr_open` tickets, so a gate that failed in `merging` hands
+ * its ticket back.
+ */
+function recordJobError(store, id, error) {
+  const ticket = store.readTicket(id);
+  if (!ticket) return;
+  const message = (String(error?.stderr || "").trim() || String(error?.message || error)).split("\n")[0].slice(0, 400);
+  store.transitionTicket(id, ticket.status === "merging" ? "pr_open" : ticket.status, {
+    lastError: `Queue job failed: ${message}`,
+    lastFailedCheck: "queue-job",
+  });
+}
+
+function dispatchMerge(jobs, store, id, run) {
   const job = jobs.mergeChain.then(run);
   jobs.mergeChain = job.catch(() => {});
-  return dispatch(jobs, id, () => job);
+  return dispatch(jobs, store, id, () => job);
 }
 
 /**
@@ -686,7 +713,7 @@ async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs })
   const mergeDispatched = [];
   for (const ticket of store.listTickets().filter((t) => t.status === "pr_open" && idle(t))) {
     mergeDispatched.push(ticket.id);
-    dispatchMerge(jobs, ticket.id, async () => {
+    dispatchMerge(jobs, store, ticket.id, async () => {
       const current = store.readTicket(ticket.id);
       if (current?.status !== "pr_open") return;
       await processPrSerial({ store, ticket: current, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, deps });
@@ -710,7 +737,7 @@ async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs })
   const fixDispatched = [];
   for (const ticket of store.listTickets().filter((t) => t.status === "fixing" && !t.pid && idle(t))) {
     fixDispatched.push(ticket.id);
-    dispatch(jobs, ticket.id, () =>
+    dispatch(jobs, store, ticket.id, () =>
       runReviewFix({ store, ticket, issue: issueById.get(ticket.id) || null, config, tracker, deps }),
     );
   }
@@ -718,7 +745,7 @@ async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs })
   const workerDispatched = [];
   for (const issue of frontier.selected.filter((i) => !jobs.running.has(i.id))) {
     workerDispatched.push(issue.id);
-    dispatch(jobs, issue.id, () =>
+    dispatch(jobs, store, issue.id, () =>
       runSingleWorker({ store, issue, config, baseBranch: defaultBranch, baseRef, tracker, maxRetries, deps }),
     );
   }

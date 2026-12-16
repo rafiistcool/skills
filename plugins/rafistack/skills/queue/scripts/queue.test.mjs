@@ -1380,6 +1380,139 @@ test("a started T3 worker that no queue loop owns is handed to the thread poller
   }
 });
 
+test("a T3 worker picked up after a queue restart gets its T3 worktree when its PR opens", async () => {
+  const dir = makeTempDir("rafistack-q-restart-wt-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    for (const id of ["ENG-1", "ENG-2"]) {
+      store.createTicket({ id, specId: null, title: id, maxRetries: 2, branch: `feature/${id.toLowerCase()}` });
+      // Started by a loop that has since been restarted.
+      store.transitionTicket(id, "running", { attempt: 1, pid: process.pid, threadId: `mcp:${id}` });
+    }
+    const config = makeConfig({ queue: { harness: "t3", defaultMergeLevel: "A" } });
+    const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+    await tickOnce({
+      store,
+      tracker,
+      config,
+      deps: {
+        detectDefaultBranch: () => "main",
+        resolveBaseRef: () => "origin/main",
+        lookupPrByBranch: () => null,
+        readT3Thread: ({ threadId }) => ({
+          status: "completed",
+          reply: `PR_URL=https://github.com/acme/repo/pull/${threadId.slice(-1)}`,
+          // T3 does not always report the thread's worktree.
+          worktreePath: threadId === "mcp:ENG-1" ? "/t3/worktrees/eng-1" : null,
+        }),
+        findWorktreeForBranch: ({ branch }) => `/t3/worktrees/by-branch/${branch}`,
+        fetchPrStatus: ({ prRef }) => ({ number: Number(prRef), state: "OPEN", isDraft: false }),
+      },
+    });
+
+    assert.equal(store.readTicket("ENG-1").status, "ready_for_human");
+    assert.equal(store.readTicket("ENG-1").worktreePath, "/t3/worktrees/eng-1");
+    assert.equal(store.readTicket("ENG-2").worktreePath, "/t3/worktrees/by-branch/feature/eng-2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a rebase that throws goes to the worker thread instead of leaving the ticket in merging", async () => {
+  const f = fixLoopFixture({
+    prefix: "rafistack-q-rebase-throws-",
+    rollupFor: () => GREEN,
+    mergeStateFor: (head) => (head === "sha-1" ? "BEHIND" : "CLEAN"),
+  });
+  const rebasedIn = [];
+  // The ticket still names the queue's own worktree folder, which T3 never creates.
+  f.deps.findWorktreeForBranch = ({ branch }) => (branch === "feature/eng-5-auth" ? "/t3/wt/eng-5" : null);
+  f.deps.rebaseAndPushWorktree = ({ worktreePath }) => {
+    rebasedIn.push(worktreePath);
+    throw Object.assign(new Error("Command failed: git fetch origin v0.17"), {
+      stderr: Buffer.from("fatal: unable to access 'https://github.com/acme/repo/': Could not resolve host\n"),
+    });
+  };
+  try {
+    assert.equal(await f.tickUntilSettled(), "merged");
+    assert.deepEqual(rebasedIn, ["/t3/wt/eng-5"]);
+    assert.equal(f.store.readTicket("ENG-5").worktreePath, "/t3/wt/eng-5");
+    assert.equal(f.state.fixes.length, 1);
+    assert.match(f.state.fixes[0].prompt, /### Rebase onto origin\/v0\.17/);
+    assert.match(f.state.fixes[0].prompt, /could not rebase in \/t3\/wt\/eng-5: fatal: unable to access/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a merging ticket that no job owns and no merge gate holds goes back to pr_open", () => {
+  const dir = makeTempDir("rafistack-q-stale-merging-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-9", specId: null, title: "Stranded", maxRetries: 2 });
+    store.transitionTicket("ENG-9", "running", { attempt: 1 });
+    store.transitionTicket("ENG-9", "pr_open", { prNumber: 9 });
+    store.transitionTicket("ENG-9", "merging", {});
+
+    store.reconcileStaleRuns({ owned: new Set(["ENG-9"]) });
+    assert.equal(store.readTicket("ENG-9").status, "merging", "the loop that runs the gate keeps it");
+
+    const release = store.acquireMergeLock();
+    store.reconcileStaleRuns();
+    assert.equal(store.readTicket("ENG-9").status, "merging", "a gate running in another process keeps it");
+    release();
+
+    store.reconcileStaleRuns();
+    const ticket = store.readTicket("ENG-9");
+    assert.equal(ticket.status, "pr_open");
+    assert.equal(ticket.lastFailedCheck, "merge-gate");
+    assert.match(
+      formatMorningBrief(buildStatusReport({ store, config: makeConfig() })),
+      /ENG-9 \[pr_open[^\n]*\n  Last error: No queue process finished the merge gate/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a queue job that throws leaves its error on the ticket, where brief shows it", async () => {
+  const dir = makeTempDir("rafistack-q-job-error-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-4", specId: null, title: "Unreachable PR", maxRetries: 2 });
+    store.transitionTicket("ENG-4", "running", { attempt: 1 });
+    store.transitionTicket("ENG-4", "pr_open", { prNumber: 4 });
+    const config = makeConfig({ queue: { harness: "t3" } });
+    const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+    const jobs = createJobs();
+    await tickOnce({
+      store,
+      tracker,
+      config,
+      jobs,
+      deps: {
+        detectDefaultBranch: () => "main",
+        resolveBaseRef: () => "origin/main",
+        fetchPrStatus: () => {
+          throw new Error("gh: could not resolve host api.github.com");
+        },
+      },
+    });
+    await settleJobs(jobs);
+
+    assert.equal(jobs.errors.length, 1);
+    const ticket = store.readTicket("ENG-4");
+    assert.equal(ticket.status, "pr_open");
+    assert.equal(ticket.lastError, "Queue job failed: gh: could not resolve host api.github.com");
+    assert.match(
+      formatMorningBrief(buildStatusReport({ store, config })),
+      /Last error: Queue job failed: gh: could not resolve host/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a T3 worker's thread id is stored while the worker still runs", async () => {
   const dir = makeTempDir("rafistack-q-early-thread-");
   try {
