@@ -16,6 +16,7 @@ import {
   removeWorktreeAndBranch,
   resolveBaseRef,
   resolveEffectiveBaseBranch,
+  settleWorker,
   spawnWorkerProcess,
 } from "./worker.mjs";
 
@@ -135,7 +136,9 @@ export function formatMorningBrief(report) {
           ? "still working, no PR_URL yet"
           : t.lastFailedCheck === "worker-process"
             ? "still working, picked up after a queue restart"
-            : "waiting for your answer";
+            : t.lastFailedCheck === "worker-cli-exit"
+              ? "still working, the T3 CLI stopped waiting on it"
+              : "waiting for your answer";
       lines.push(`- ${t.id} [${why}]: ${t.title}`);
       if (t.threadLink) lines.push(`  T3 thread: ${t.threadLink}`);
     }
@@ -279,8 +282,8 @@ export async function runSingleWorker({
     }
   });
 
-  const outcome = await proc.done;
-  const logText = proc.readLog();
+  const { outcome, readReply } = await settleWorker({ proc, harness: config.queue.harness, repoRoot: store.repoRoot, deps });
+  const logText = readReply();
   const thread = outcome.thread || null;
 
   if (usesT3) {
@@ -299,6 +302,10 @@ export async function runSingleWorker({
     return { status: "waiting", ticket: waiting };
   }
 
+  if (outcome.threadOpen) {
+    return { status: "waiting", ticket: pollOpenThread({ store, ticketId: ticket.id, outcome, what: `attempt ${attempt}` }) };
+  }
+
   if (outcome.spawnError || outcome.exitCode !== 0) {
     const threadError = thread?.error ? `: ${thread.error}` : "";
     return await handleFailure({
@@ -315,6 +322,23 @@ export async function runSingleWorker({
   }
 
   return await recordWorkerReply({ store, ticketId: ticket.id, issue, config, tracker, replyText: logText, thread, deps });
+}
+
+/**
+ * The T3 CLI that waited on a worker or fix round exited while its thread
+ * still works. The ticket waits for the thread poller, so no second attempt
+ * starts beside the thread and its branch stays as it is.
+ */
+function pollOpenThread({ store, ticketId, outcome, what }) {
+  const { id, link } = outcome.thread;
+  const signal = outcome.signal ? ` (signal ${outcome.signal})` : "";
+  return store.transitionTicket(ticketId, "waiting", {
+    pid: null,
+    threadId: id,
+    threadLink: link || store.readTicket(ticketId).threadLink || null,
+    lastError: `The T3 CLI waiting on ${what} exited with code ${outcome.exitCode}${signal}, but its thread is still open; polling it${link ? `: ${link}` : ""}`,
+    lastFailedCheck: "worker-cli-exit",
+  });
 }
 
 /**
@@ -417,8 +441,8 @@ export async function runReviewFix({ store, ticket, issue, config, tracker, deps
   });
   store.transitionTicket(ticket.id, "fixing", { pid: proc.pid ?? null, logPath });
 
-  const outcome = await proc.done;
-  const reply = proc.readLog();
+  const { outcome, readReply } = await settleWorker({ proc, harness: "t3", repoRoot: store.repoRoot, threadId: ticket.threadId, deps });
+  const reply = readReply();
 
   if (outcome.waitingForHuman) {
     const waiting = store.transitionTicket(ticket.id, "waiting", {
@@ -427,6 +451,9 @@ export async function runReviewFix({ store, ticket, issue, config, tracker, deps
       lastFailedCheck: "worker-waiting",
     });
     return { status: "waiting", ticket: waiting };
+  }
+  if (outcome.threadOpen) {
+    return { status: "waiting", ticket: pollOpenThread({ store, ticketId: ticket.id, outcome, what: `fix round ${ticket.fixRound}` }) };
   }
   if (outcome.spawnError || outcome.exitCode !== 0) {
     const threadError = outcome.thread?.error ? `: ${outcome.thread.error}` : "";

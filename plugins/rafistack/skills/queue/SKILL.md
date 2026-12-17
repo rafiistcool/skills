@@ -54,6 +54,7 @@ With `--harness t3` (or `queue.harness: "t3"` in `.agents/toolkit.local.json`), 
 - `--model` takes `<provider>/<model>`, for example `claudeAgent/claude-opus-5-5`. Leave it empty to use the project's default model in T3. `--effort` applies only together with a model.
 - A worker reply without the `PR_URL=` line means the thread ended a turn mid-work, for example while tests still ran in the background. The ticket moves to `waiting` and the queue polls the thread until a reply carries `PR_URL=`. It never reviews or merges a branch the worker has not reported as pushed.
 - When a worker thread asks a question, the ticket moves to `waiting`. `brief` lists it with the thread link. Once the user answers in T3 and the thread finishes, the next cycle picks up the PR from the thread's reply. No new worker starts.
+- The `t3 thread start|send --wait` CLI can exit without its result while the thread works on, for example with code 130 when its stream to the T3 server is cut. The queue then reads the thread instead of trusting the exit code. A completed thread counts with its reply. A thread that is still open moves the ticket to `waiting` (`brief`: "the T3 CLI stopped waiting on it"), so no second attempt starts beside it and its branch stays. A reviewer follows its open thread until it ends. Only a failed or vanished thread, or one the queue cannot find, fails the attempt.
 - A `t3` reviewer (`--review-harness t3`) runs in its own T3 worktree branched from the ticket branch. The queue removes that worktree after reading the verdict.
 
 ## Review gate

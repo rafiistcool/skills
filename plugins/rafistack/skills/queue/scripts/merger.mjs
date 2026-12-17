@@ -9,6 +9,7 @@ import {
   parseReviewVerdict,
   refreshReviewCheckout,
   removeWorktreeAndBranch,
+  settleWorker,
   spawnWorkerProcess,
 } from "./worker.mjs";
 
@@ -348,7 +349,15 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
       title: `Review ${ticket.id}${reviewer.role ? ` (${reviewer.role})` : ""}`,
       threadId: sameThread ? previous.threadId : "",
     });
-    const outcome = await proc.done;
+    // A reviewer has no ticket of its own for the thread poller, so an open thread is followed here.
+    const { outcome, readReply } = await settleWorker({
+      proc,
+      harness: reviewer.harness,
+      repoRoot: store.repoRoot,
+      threadId: sameThread ? previous.threadId : "",
+      follow: true,
+      deps,
+    });
     const thread = outcome.thread || (sameThread ? { id: previous.threadId, worktreePath: previous.worktreePath } : null);
     if (outcome.waitingForHuman) {
       return { i, label, waiting: `Reviewer ${label} asked a question instead of giving a verdict${outcome.thread?.link ? `: ${outcome.thread.link}` : ""}` };
@@ -363,7 +372,7 @@ export async function runQueueReviewGate({ store, ticket, issue, pr, baseRef, co
           : `Reviewer ${label} exited with code ${outcome.exitCode}${outcome.thread?.error ? `: ${outcome.thread.error}` : ""}`,
       };
     }
-    const parsed = parseReviewVerdict(proc.readLog());
+    const parsed = parseReviewVerdict(readReply());
     if (parsed.verdict === "CHANGES_REQUESTED") {
       const inThread = reviewer.harness === "t3" && thread?.id && thread?.worktreePath;
       return {
