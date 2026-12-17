@@ -491,7 +491,8 @@ export function parseT3Result(text) {
  * could not be asked (server down), so the caller tries again later.
  */
 export function readT3Thread({ threadId, repoRoot }) {
-  if (!threadId) return { status: "missing", link: null, worktreePath: null, branch: null, reply: "" };
+  const none = { link: null, worktreePath: null, branch: null, runId: null, reply: "" };
+  if (!threadId) return { status: "missing", ...none };
   try {
     const out = execFileSync("t3", ["thread", "show", threadId, "--json", "--messages", "1"], {
       cwd: repoRoot,
@@ -506,19 +507,77 @@ export function readT3Thread({ threadId, repoRoot }) {
       link: thread.link || null,
       worktreePath: thread.worktreePath || null,
       branch: thread.branch || null,
+      runId: thread.latestRunId || null,
       reply: lastAssistant?.text || "",
     };
   } catch (error) {
     const missing = /no longer available|not found/i.test(String(error.stderr || ""));
-    return { status: missing ? "missing" : null, link: null, worktreePath: null, branch: null, reply: "" };
+    return { status: missing ? "missing" : null, ...none };
   }
+}
+
+const sleepFor = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+
+/**
+ * Waits for a process from `spawnWorkerProcess` and returns its `outcome` and
+ * `readReply`. A `t3 thread start|send --wait` CLI can exit without its result
+ * line while the thread works on (130 when its stream to the T3 server is
+ * cut), so then the thread decides, not the exit code:
+ * - completed: a success with the thread's reply, as if the CLI had printed it.
+ * - still open, or T3 cannot be asked: `outcome.threadOpen`, so the caller
+ *   polls the thread instead of starting another attempt. With `follow` (a
+ *   reviewer, which has no ticket of its own to poll from) this polls the
+ *   thread until it stops running; a thread that then waits counts as a question.
+ * - failed, gone, or no thread id: the CLI's failure stands.
+ * The thread id comes from `threadId` (a `send`) or `proc.threadStarted`,
+ * because `start` prints it only at the end. After a `send`, a completed
+ * thread whose run is still `proc.priorRunId` never started the new turn.
+ */
+export async function settleWorker({ proc, harness, repoRoot, threadId = "", follow = false, deps = {} }) {
+  const outcome = await proc.done;
+  const readReply = () => proc.readLog();
+  if (harness !== "t3" || outcome.spawnError || outcome.exitCode === 0 || outcome.thread) {
+    return { outcome, readReply };
+  }
+  const id = threadId || (await proc.threadStarted)?.threadId || null;
+  if (!id) return { outcome, readReply };
+
+  const readThread = deps.readT3Thread || readT3Thread;
+  const sleep = deps.sleep || sleepFor;
+  let state = readThread({ threadId: id, repoRoot });
+  // In `follow` a server that stays unreachable ends the wait instead of holding the merge gate forever.
+  for (let unreachable = 0; follow && (state.status === "running" || (state.status === null && unreachable < 10)); ) {
+    unreachable = state.status === null ? unreachable + 1 : 0;
+    await sleep(deps.t3PollMs ?? 30000);
+    state = readThread({ threadId: id, repoRoot });
+  }
+  const thread = {
+    id,
+    status: state.status,
+    error: null,
+    link: state.link || null,
+    worktreePath: state.worktreePath || null,
+    branch: state.branch || null,
+  };
+  const newTurn = !(proc.priorRunId && state.runId === proc.priorRunId);
+  if (state.status === "completed" && newTurn) {
+    return { outcome: { exitCode: 0, signal: null, spawnError: null, thread }, readReply: () => state.reply || "" };
+  }
+  if (follow && state.status === "waiting") {
+    return { outcome: { exitCode: 2, signal: null, spawnError: null, waitingForHuman: true, thread }, readReply: () => state.reply || "" };
+  }
+  if (!follow && (state.status === "running" || state.status === "waiting" || state.status === null)) {
+    return { outcome: { ...outcome, threadOpen: true, thread }, readReply };
+  }
+  return { outcome: { ...outcome, thread }, readReply };
 }
 
 /**
  * Starts a worker or reviewer and resolves `done` when it exits. On the `t3`
  * harness the outcome also carries `thread` ({ id, link, worktreePath, branch,
  * status, error }) and `waitingForHuman` (exit code 2: the thread asked a
- * question), and `readLog` returns the agent's final reply.
+ * question), and `readLog` returns the agent's final reply. `thread` is null
+ * when the CLI printed no result; `settleWorker` then asks the thread itself.
  */
 export function spawnWorkerProcess({
   harness,
@@ -547,6 +606,8 @@ export function spawnWorkerProcess({
   }
   const { bin, args } = invocation;
   const isT3 = harness === "t3";
+  // The run a `send` follows on, so `settleWorker` can tell its new turn from the last one.
+  const priorRunId = isT3 && threadId ? readT3Thread({ threadId, repoRoot }).runId : null;
   const readRawLog = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
   const logFd = openSync(logPath, "w");
   const child = spawn(bin, args, {
@@ -590,6 +651,7 @@ export function spawnWorkerProcess({
   return {
     pid: child.pid,
     done,
+    priorRunId,
     // `t3 thread start --wait` prints the thread id only at the end. Finding the
     // new thread by title right away lets a later queue loop take it over.
     threadStarted: isT3 && !threadId && title ? findT3ThreadByTitle({ repoRoot, title, since: Date.now() - 5000 }) : null,

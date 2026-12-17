@@ -1690,3 +1690,161 @@ test("a check that reports a passing conclusion counts as passed even when GitHu
   const running = { ...pr, statusCheckRollup: [{ name: "Branch rules", status: "IN_PROGRESS", conclusion: "" }] };
   assert.equal(evaluateMergeGate({ pr: running, mergeLevel: "B" }).action, "wait", "a check without a conclusion still runs");
 });
+
+// `t3 thread start|send --wait` exits 130 without its result line when its stream to the T3 server is cut.
+const interruptedCli = (extra = {}) => ({
+  pid: 1,
+  done: Promise.resolve({ exitCode: 130, signal: null, spawnError: null, thread: null }),
+  readLog: () => "",
+  ...extra,
+});
+
+test("a T3 worker whose CLI exits 130 is judged by its thread, not by the exit code", async () => {
+  const dir = makeTempDir("rafistack-q-cli-130-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({ queue: { harness: "t3", defaultMergeLevel: "A", maxConcurrentSpecs: 1, maxConcurrentTickets: 5 } });
+    const issue = (id, priority) => ({ id, specId: "SPEC-1", title: id, labels: ["ready-for-agent"], blockedBy: [], priority, createdAt: "2026-01-01" });
+    // ENG-1 still runs, ENG-2 finished, ENG-3 failed, ENG-4 never showed up in T3.
+    const issues = [issue("ENG-1", 1), issue("ENG-2", 2), issue("ENG-3", 3), issue("ENG-4", 4)];
+    const tracker = { fetchIssues: async () => issues, markMerged: async () => {}, markNeedsHuman: async () => {} };
+    const threads = new Map([
+      ["mcp:ENG-1", { status: "running", link: "https://app.t3.codes/t/1", reply: "" }],
+      ["mcp:ENG-2", { status: "completed", link: "https://app.t3.codes/t/2", worktreePath: "/t3/wt/2", reply: "Done.\nPR_URL=https://github.com/acme/repo/pull/2" }],
+      ["mcp:ENG-3", { status: "failed", link: "https://app.t3.codes/t/3", reply: "" }],
+    ]);
+    const released = [];
+    const spawned = [];
+    const deps = {
+      detectDefaultBranch: () => "main",
+      resolveBaseRef: () => "origin/main",
+      removeWorktreeAndBranch: (args) => released.push(args.branch),
+      lookupPrByBranch: () => null,
+      fetchPrStatus: ({ prRef }) => ({ number: Number(prRef), state: "OPEN", isDraft: false }),
+      readT3Thread: ({ threadId }) => threads.get(threadId) || { status: "missing", reply: "" },
+      // The CLI prints the thread id only at the end, so the id comes from the title lookup.
+      spawnWorkerProcess: ({ title }) => {
+        const id = title.split(":")[0];
+        spawned.push(id);
+        return interruptedCli({ threadStarted: Promise.resolve(id === "ENG-4" ? null : { threadId: `mcp:${id}`, link: null }) });
+      },
+    };
+
+    await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+
+    const open = store.readTicket("ENG-1");
+    assert.equal(open.status, "waiting");
+    assert.equal(open.lastFailedCheck, "worker-cli-exit");
+    assert.equal(open.threadId, "mcp:ENG-1");
+    assert.equal(open.threadLink, "https://app.t3.codes/t/1");
+    assert.match(open.lastError, /exited with code 130, but its thread is still open/);
+    assert.match(formatMorningBrief(buildStatusReport({ store, config })), /ENG-1 \[still working, the T3 CLI stopped waiting on it\]/);
+
+    const finished = store.readTicket("ENG-2");
+    assert.equal(finished.status, "ready_for_human");
+    assert.equal(finished.prNumber, 2);
+    assert.equal(finished.worktreePath, "/t3/wt/2");
+
+    assert.equal(store.readTicket("ENG-3").status, "retrying");
+    assert.equal(store.readTicket("ENG-3").lastFailedCheck, "worker-exit");
+    assert.equal(store.readTicket("ENG-4").status, "retrying");
+
+    // The open thread gets no second attempt and keeps its branch until it reports its PR.
+    const ownBranch = (id) => released.filter((b) => b === store.readTicket(id).branch).length;
+    await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+    assert.equal(store.readTicket("ENG-1").status, "waiting");
+    assert.equal(spawned.filter((id) => id === "ENG-1").length, 1);
+    assert.equal(ownBranch("ENG-1"), 1);
+    threads.set("mcp:ENG-1", { status: "completed", reply: "PR_URL=https://github.com/acme/repo/pull/1" });
+    await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+    const done = store.readTicket("ENG-1");
+    assert.equal(done.status, "ready_for_human");
+    assert.equal(done.attempt, 1);
+    assert.equal(ownBranch("ENG-1"), 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a fix round whose T3 CLI exits 130 is judged by the turn it started in the worker thread", async () => {
+  const dir = makeTempDir("rafistack-q-fix-130-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    const config = makeConfig({
+      queue: { harness: "t3", defaultMergeLevel: "B", review: { mode: "single", reviewers: [{ harness: "t3", model: "" }] } },
+    });
+    const tracker = { markNeedsHuman: async () => {} };
+    const fixing = (id) => {
+      store.createTicket({ id, specId: null, title: id, maxRetries: 2 });
+      store.transitionTicket(id, "running", { attempt: 1, threadId: `mcp:${id}`, threadLink: `https://app.t3.codes/t/${id}` });
+      store.transitionTicket(id, "pr_open", { prUrl: "https://github.com/acme/repo/pull/7", prNumber: 7 });
+      return store.transitionTicket(id, "fixing", { fixRound: 1, reviewFindings: [{ label: "t3", details: "- x" }] });
+    };
+    // The thread was on run 1 when the queue sent the findings.
+    const threads = new Map([
+      ["mcp:ENG-1", { status: "running", runId: "run:2", reply: "" }],
+      ["mcp:ENG-2", { status: "completed", runId: "run:2", reply: "Fixed.\nPR_URL=https://github.com/acme/repo/pull/7" }],
+      ["mcp:ENG-3", { status: "completed", runId: "run:1", reply: "Old reply.\nPR_URL=https://github.com/acme/repo/pull/7" }],
+    ]);
+    const deps = {
+      lookupPrByBranch: () => null,
+      findWorktreeForBranch: () => null,
+      readT3Thread: ({ threadId }) => threads.get(threadId),
+      spawnWorkerProcess: () => interruptedCli({ priorRunId: "run:1" }),
+    };
+    const run = (id) => runReviewFix({ store, ticket: fixing(id), issue: { id, title: id }, config, tracker, deps });
+
+    assert.equal((await run("ENG-1")).status, "waiting");
+    assert.equal(store.readTicket("ENG-1").lastFailedCheck, "worker-cli-exit");
+    assert.equal(store.readTicket("ENG-1").threadLink, "https://app.t3.codes/t/ENG-1");
+    assert.equal((await run("ENG-2")).status, "pr_open");
+    // Still on run 1: the findings never reached the thread, so its old reply does not count.
+    assert.equal((await run("ENG-3")).status, "needs_human");
+    assert.equal(store.readTicket("ENG-3").lastFailedCheck, "review-fix");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a T3 reviewer whose CLI exits 130 follows its thread to the verdict", async () => {
+  const dir = makeTempDir("rafistack-q-review-130-");
+  try {
+    const store = new QueueStore(join(dir, "state"), dir);
+    store.createTicket({ id: "ENG-9", specId: null, title: "Reviewed", maxRetries: 2 });
+    store.transitionTicket("ENG-9", "running", { attempt: 1 });
+    const ticket = store.transitionTicket("ENG-9", "pr_open", { prUrl: "https://github.com/acme/repo/pull/9", prNumber: 9 });
+    const config = makeConfig({
+      queue: { harness: "t3", review: { mode: "single", reviewers: [{ harness: "t3", model: "" }] } },
+    });
+    const gate = (states) => {
+      const reads = [...states];
+      return runQueueReviewGate({
+        store,
+        ticket,
+        issue: { id: "ENG-9", title: "Reviewed" },
+        pr: { number: 9, url: ticket.prUrl, headRefOid: `sha-${states.length}` },
+        baseRef: "origin/main",
+        config,
+        deps: {
+          removeWorktreeAndBranch: () => {},
+          sleep: async () => {},
+          readT3Thread: () => (reads.length > 1 ? reads.shift() : reads[0]),
+          spawnReviewerProcess: () => interruptedCli({ threadStarted: Promise.resolve({ threadId: "mcp:r", link: null }) }),
+        },
+      });
+    };
+
+    const approved = await gate([
+      { status: "running", reply: "" },
+      { status: null, reply: "" },
+      { status: "completed", worktreePath: "/t3/wt/r", reply: "Looks right.\nREVIEW_VERDICT=APPROVE" },
+    ]);
+    assert.equal(approved.ok, true);
+
+    const failed = await gate([{ status: "running", reply: "" }, { status: "failed", reply: "" }]);
+    assert.equal(failed.ok, false);
+    assert.match(failed.reason, /exited with code 130/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
