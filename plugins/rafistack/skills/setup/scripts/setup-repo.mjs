@@ -1803,6 +1803,7 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
     resolvedGlobal.reviews.queueGate.reviewers.length > 0
   ) {
     merged.queue.review = {
+      ...merged.queue.review,
       mode: resolvedGlobal.reviews.mode !== "none" ? resolvedGlobal.reviews.mode : "cross-provider",
       reviewers: clone(resolvedGlobal.reviews.queueGate.reviewers),
     };
