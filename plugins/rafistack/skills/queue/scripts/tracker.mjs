@@ -3,10 +3,10 @@ import { join } from "node:path";
 
 const LINEAR_ENDPOINT = "https://api.linear.app/graphql";
 
+/** A setting only the user can fix, so trying again does not help. */
+export class ConfigError extends Error {}
+
 async function linearGraphQL(apiKey, query, variables = {}, fetchImpl = globalThis.fetch) {
-  if (!apiKey) {
-    throw new Error("LINEAR_API_KEY is not set. Export LINEAR_API_KEY to use the Linear tracker.");
-  }
   const response = await fetchImpl(LINEAR_ENDPOINT, {
     method: "POST",
     headers: {
@@ -15,6 +15,9 @@ async function linearGraphQL(apiKey, query, variables = {}, fetchImpl = globalTh
     },
     body: JSON.stringify({ query, variables }),
   });
+  if (response.status === 401) {
+    throw new ConfigError("Linear rejected LINEAR_API_KEY (HTTP 401). Export a valid key.");
+  }
   if (!response.ok) {
     throw new Error(`Linear API HTTP ${response.status}: ${await response.text()}`);
   }
@@ -69,6 +72,10 @@ export function normalizeLinearIssues(nodes) {
 export function createLinearTracker({ team, apiKey = process.env.LINEAR_API_KEY, fetchImpl = globalThis.fetch }) {
   if (!team) {
     throw new Error("tracker.team is required for the Linear tracker. Run /setup to configure it.");
+  }
+
+  if (!apiKey) {
+    throw new Error("LINEAR_API_KEY is not set. Export LINEAR_API_KEY to use the Linear tracker.");
   }
 
   let cachedTeamMeta = null;

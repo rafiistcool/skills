@@ -240,6 +240,9 @@ export class QueueStore {
       fixRound: 0,
       reviewFindings: null,
       rereview: [],
+      // A head whose CI failure the worker declined: `{ headSha, declined, attempts }`,
+      // with the attempt each failed Actions run had when the queue re-ran it.
+      ciRerun: null,
       lastError: null,
       lastFailedCheck: null,
       createdAt: now,

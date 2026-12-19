@@ -76,7 +76,8 @@ When a reviewer requests changes, CI fails on the PR, or the queue's rebase onto
 
 1. The queue sends the findings to the worker thread that owns the ticket (`t3 thread send --wait`): each reviewer's findings, the failing CI checks with their job links, or the rebase conflict. The worker fixes them on the same branch and pushes. It opens no new PR.
 2. The ticket returns to `pr_open`. Once CI is green again, only the reviewers that requested changes review the new head. A `t3` reviewer does it in its own thread, with its kept worktree moved to the new head. Reviewers that approved keep their approval.
-3. Reviews, CI and rebases share one budget of `queue.review.maxFixRounds` rounds (default 3). When it is used up, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding (or a CI failure does not come from its PR), the ticket escalates to `needs-human` with its findings kept for `resume --fix`.
+3. Reviews, CI and rebases share one budget of `queue.review.maxFixRounds` rounds (default 3). When it is used up, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding, the ticket escalates to `needs-human` with its findings kept for `resume --fix`.
+4. A worker also declines a CI failure that does not come from its PR, such as a network error or a flaky test. If it pushed nothing, the ticket returns to `pr_open` and the queue re-runs the failed jobs once for that head, after the CI run is complete. The ticket keeps this state, so a loop restart does not lose it. The ticket escalates as `review-fix-declined` when the head fails again after its re-run, when the failed check is not from GitHub Actions, or when GitHub refuses the re-run. The escalation names the reason.
 
 `brief` shows the round as `fix round <n>/<max>`. Other worker harnesses keep the old behavior: a failure costs a worker attempt.
 
@@ -87,6 +88,7 @@ A `t3` reviewer settles its own thread when its verdict is written, so finished 
 `start` without `--once` checks every `--poll-seconds` (default 30). Each cycle answers polled T3 threads, then dispatches merge gates, fix rounds and new workers as jobs and returns without waiting for them. A slow worker or reviewer therefore never holds up another ticket's merge. Merge gates still run one at a time. `start --once` keeps waiting for everything it started.
 
 - Stop gracefully with `pause`: no new workers start, running ones finish, and their PRs still go through the merge gate. Then `resume`.
+- An error in a cycle, such as a tracker that cannot be reached, does not end the loop. The loop logs `cycle failed` and tries again after `--poll-seconds`, then after twice as long each time, up to 5 minutes. A missing or rejected `LINEAR_API_KEY` at start ends it.
 - Ctrl-C (or SIGTERM) stops the loop after the current cycle. Workers run in their own process group, so they keep running, and the loop waits for them before it exits.
 - A loop that dies without that wait loses nothing on the `t3` harness. The queue stores each worker's thread id as soon as the thread exists, and the next `start` hands every started worker or fix round it does not run itself to the thread poller, which picks up the result when the thread finishes. Run one loop per repository at a time; `plan` and `brief` change no ticket, so they are safe beside a running loop.
 

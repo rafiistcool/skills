@@ -1,4 +1,4 @@
-import { handleFailure, maxFixRounds, processPrSerial } from "./merger.mjs";
+import { fetchPrStatus, handleFailure, maxFixRounds, processPrSerial } from "./merger.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { IN_FLIGHT_STATUSES, ticketBranchName } from "./state.mjs";
 import {
@@ -351,13 +351,25 @@ async function recordWorkerReply({ store, ticketId, issue, config, tracker, repl
   const findPr = deps.lookupPrByBranch || lookupPrByBranch;
   const ticket = store.readTicket(ticketId);
   if (declinedReviewFix(replyText)) {
+    const declined = `Worker declined the findings of fix round ${ticket.fixRound}: ${String(replyText).trim().slice(-600)}`;
+    const ciHead = ticket.reviewFindings?.find((f) => f.source === "ci")?.headSha;
+    const getPr = deps.fetchPrStatus || fetchPrStatus;
+    if (ciHead && getPr({ repoRoot: store.repoRoot, prRef: ticket.prNumber || ticket.prUrl }).headRefOid === ciHead) {
+      const updated = store.transitionTicket(ticket.id, "pr_open", {
+        pid: null,
+        ciRerun: { headSha: ciHead, declined, attempts: {} },
+        lastError: "Worker declined the CI failure; the queue re-runs the failed jobs once the CI run is complete",
+        lastFailedCheck: "review-fix-declined",
+      });
+      return { status: "pr_open", ticket: updated };
+    }
     return await handleFailure({
       store,
       ticket,
       issue,
       config,
       tracker,
-      reason: `Worker declined the findings of fix round ${ticket.fixRound}: ${String(replyText).trim().slice(-600)}`,
+      reason: declined,
       failedCheck: "review-fix-declined",
       allowRetry: false,
     });
@@ -491,7 +503,7 @@ export function resumeFixLoop({ store, ticketId, config }) {
   if (!ticket.reviewFindings?.length) {
     throw new Error(`Ticket ${ticketId} has no stored findings (it escalated for: ${ticket.lastFailedCheck || "unknown"})`);
   }
-  return store.transitionTicket(ticketId, "fixing", { pid: null, fixRound: 1, lastError: null, lastFailedCheck: null });
+  return store.transitionTicket(ticketId, "fixing", { pid: null, fixRound: 1, ciRerun: null, lastError: null, lastFailedCheck: null });
 }
 
 /**

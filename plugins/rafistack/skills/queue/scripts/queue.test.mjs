@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
+import { main } from "./cli.mjs";
 import { evaluateMergeGate, fetchPrStatus, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
@@ -1993,4 +1994,164 @@ test("a T3 reviewer whose CLI exits 130 follows its thread to the verdict", asyn
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/**
+ * A T3 ticket on `sha-1` whose Actions run 77 failed and whose worker declines
+ * the CI fix round. `ci` is GitHub's side: the run's state and the re-runs asked for.
+ */
+function declinedCiFixture({ prefix, url = "https://github.com/acme/repo/actions/runs/77/job/1", pushes = false }) {
+  const ci = { conclusion: "FAILURE", status: "completed", attempt: 1, reruns: [] };
+  const f = fixLoopFixture({
+    prefix,
+    rollupFor: () => [{ name: "Frontend", status: "COMPLETED", conclusion: ci.conclusion, detailsUrl: url }],
+  });
+  f.deps.spawnWorkerProcess = (args) => {
+    f.state.fixes.push(args);
+    if (pushes) f.state.head = "sha-2";
+    return {
+      pid: 8,
+      done: Promise.resolve({ exitCode: 0, signal: null, spawnError: null, thread: { id: args.threadId } }),
+      readLog: () => "The checkout hung, nothing in this PR.\nREVIEW_FIX=DECLINED",
+    };
+  };
+  f.deps.fetchCiRun = () => ({ status: ci.status, attempt: ci.attempt });
+  f.deps.rerunFailedJobs = ({ runId }) => {
+    if (ci.status !== "completed") throw new Error("run 77 cannot be rerun; This workflow is already running");
+    ci.reruns.push(runId);
+  };
+  return { ...f, ci, ticket: () => f.store.readTicket("ENG-5") };
+}
+
+test("a CI failure the worker declines is re-run once the run is complete, and the PR then merges", async () => {
+  const f = declinedCiFixture({ prefix: "rafistack-q-ci-rerun-" });
+  try {
+    // Other jobs of the run still work, so GitHub would refuse a re-run.
+    f.ci.status = "in_progress";
+    await f.tick();
+    await f.tick();
+    assert.equal(f.ticket().status, "pr_open");
+    assert.deepEqual(f.ci.reruns, []);
+
+    f.ci.status = "completed";
+    await f.tick();
+    // GitHub can still report the old attempt right after the re-run was asked for.
+    await f.tick();
+    assert.deepEqual(f.ci.reruns, ["77"]);
+    Object.assign(f.ci, { status: "in_progress", attempt: 2 });
+    await f.tick();
+    assert.equal(f.ticket().status, "pr_open");
+
+    Object.assign(f.ci, { status: "completed", conclusion: "SUCCESS" });
+    assert.equal(await f.tickUntilSettled(), "merged");
+    assert.deepEqual(f.ci.reruns, ["77"]);
+    assert.equal(f.state.fixes.length, 1, "the worker is asked once");
+    assert.equal(f.state.escalated.length, 0);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a declined CI failure that fails again after its re-run escalates and says so", async () => {
+  const f = declinedCiFixture({ prefix: "rafistack-q-ci-rerun-fails-" });
+  try {
+    await f.tick();
+    assert.deepEqual(f.ci.reruns, ["77"]);
+    f.ci.attempt = 2;
+    assert.equal(await f.tickUntilSettled(), "needs_human");
+    assert.deepEqual(f.ci.reruns, ["77"]);
+    assert.equal(f.ticket().lastFailedCheck, "review-fix-declined");
+    assert.match(f.ticket().lastError, /re-ran the failed jobs once.*failed again.*Frontend/s);
+    assert.match(f.ticket().lastError, /The checkout hung/);
+    assert.equal(resumeFixLoop({ store: f.store, ticketId: "ENG-5", config: f.config }).status, "fixing");
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a declined CI failure that someone else already re-ran to green needs no re-run", async () => {
+  const f = declinedCiFixture({ prefix: "rafistack-q-ci-rerun-green-" });
+  const spawn = f.deps.spawnWorkerProcess;
+  f.deps.spawnWorkerProcess = (args) => {
+    Object.assign(f.ci, { attempt: 2, conclusion: "SUCCESS" });
+    return spawn(args);
+  };
+  try {
+    assert.equal(await f.tickUntilSettled(), "merged");
+    assert.deepEqual(f.ci.reruns, []);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a declined CI failure the queue cannot re-run escalates", async () => {
+  const external = declinedCiFixture({ prefix: "rafistack-q-ci-external-", url: "https://ci.example/job/9" });
+  const refused = declinedCiFixture({ prefix: "rafistack-q-ci-refused-" });
+  refused.deps.rerunFailedJobs = () => {
+    throw Object.assign(new Error("Command failed"), { stderr: "run 77 cannot be rerun; its workflow file may be broken" });
+  };
+  const pushed = declinedCiFixture({ prefix: "rafistack-q-ci-pushed-", pushes: true });
+  try {
+    for (const f of [external, refused, pushed]) {
+      assert.equal(await f.tickUntilSettled(), "needs_human");
+      assert.equal(f.ticket().lastFailedCheck, "review-fix-declined");
+      assert.match(f.ticket().lastError, /The checkout hung/);
+      assert.deepEqual(f.ci.reruns, []);
+      assert.equal(f.state.fixes.length, 1);
+    }
+    assert.match(refused.ticket().lastError, /workflow file may be broken/);
+  } finally {
+    for (const f of [external, refused, pushed]) rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+/** Runs `start` as a loop on a Linear queue whose API answers each request with the next of `answers`, then with no issues. */
+async function runLoop(answers, { apiKey = "lin_test", deps } = {}) {
+  const dir = makeTempDir("rafistack-q-loop-");
+  mkdirSync(join(dir, ".agents"));
+  writeFileSync(join(dir, ".agents", "toolkit.json"), JSON.stringify({ ...makeConfig(), tracker: { ...makeConfig().tracker, provider: "linear", team: "ENG" } }));
+  const saved = { fetch: globalThis.fetch, key: process.env.LINEAR_API_KEY, log: console.log, error: console.error };
+  const pauses = [];
+  const errors = [];
+  if (apiKey) process.env.LINEAR_API_KEY = apiKey;
+  else delete process.env.LINEAR_API_KEY;
+  globalThis.fetch = async () => {
+    const answer = answers.shift() ?? { data: { issues: { nodes: [], pageInfo: {} } } };
+    if (answer instanceof Error) throw answer;
+    return { ok: !answer.http, status: answer.http || 200, text: async () => "refused", json: async () => answer };
+  };
+  console.log = () => {};
+  console.error = (line) => errors.push(line);
+  try {
+    const code = await main(["start", "--repo", dir, "--state-dir", join(dir, "state")], deps || { sleep: async (ms) => pauses.push(ms / 1000) });
+    return { code, pauses, errors };
+  } finally {
+    globalThis.fetch = saved.fetch;
+    if (saved.key === undefined) delete process.env.LINEAR_API_KEY;
+    else process.env.LINEAR_API_KEY = saved.key;
+    Object.assign(console, { log: saved.log, error: saved.error });
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a network error in a cycle is logged and retried with a growing pause, and the loop goes on", async () => {
+  const offline = () => new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND api.linear.app") });
+  const { code, pauses, errors } = await runLoop([offline(), offline(), { http: 503 }, offline(), offline(), offline()]);
+  assert.equal(code, 0);
+  assert.deepEqual(pauses, [30, 60, 120, 240, 300, 300]);
+  assert.equal(errors.length, 6);
+  assert.match(errors[0], /fetch failed.*ENOTFOUND.*30 s/);
+});
+
+test("a missing or rejected Linear key ends the loop at start", async () => {
+  await assert.rejects(runLoop([], { apiKey: "" }), /LINEAR_API_KEY is not set/);
+  await assert.rejects(runLoop([{ http: 401 }]), /LINEAR_API_KEY/);
+});
+
+test("a loop that pauses after an error still stops at once on SIGTERM", { timeout: 5000 }, async () => {
+  const loop = runLoop([new TypeError("fetch failed")], { deps: {} });
+  setTimeout(() => process.emit("SIGTERM"), 500);
+  const { code, errors } = await loop;
+  assert.equal(code, 0);
+  assert.equal(errors.length, 1);
 });
