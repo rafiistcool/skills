@@ -145,12 +145,13 @@ function applyCliOverrides(config, opts) {
   }
   if (opts.reviewHarness) {
     if (opts.reviewHarness === "none") {
-      next.queue.review = { mode: "none", reviewers: [] };
+      next.queue.review = { ...next.queue.review, mode: "none", reviewers: [] };
     } else {
       if (!QUEUE_HARNESSES.has(opts.reviewHarness)) {
         throw new Error(`Invalid --review-harness "${opts.reviewHarness}" (expected antigravity, claude, codex, t3, or none)`);
       }
       next.queue.review = {
+        ...next.queue.review,
         mode: opts.reviewHarness === next.queue.harness ? "single" : "cross-provider",
         reviewers: [
           {

@@ -2155,3 +2155,23 @@ test("a loop that pauses after an error still stops at once on SIGTERM", { timeo
   assert.equal(code, 0);
   assert.equal(errors.length, 1);
 });
+
+test("the --review-harness flag keeps the configured number of fix rounds", async () => {
+  const dir = makeTempDir("rafistack-q-review-flag-");
+  mkdirSync(join(dir, ".agents"));
+  const toolkit = makeConfig();
+  toolkit.queue.review = { ...toolkit.queue.review, maxFixRounds: 6 };
+  writeFileSync(join(dir, ".agents", "toolkit.json"), JSON.stringify(toolkit));
+  const { log } = console;
+  try {
+    for (const harness of ["claude", "none"]) {
+      const lines = [];
+      console.log = (line) => lines.push(line);
+      await main(["status", "--json", "--repo", dir, "--state-dir", join(dir, "state"), "--review-harness", harness]);
+      assert.equal(JSON.parse(lines.join("\n")).maxFixRounds, 6, harness);
+    }
+  } finally {
+    console.log = log;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
