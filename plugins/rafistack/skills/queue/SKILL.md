@@ -57,6 +57,15 @@ With `--harness t3` (or `queue.harness: "t3"` in `.agents/toolkit.local.json`), 
 - The `t3 thread start|send --wait` CLI can exit without its result while the thread works on, for example with code 130 when its stream to the T3 server is cut. The queue then reads the thread instead of trusting the exit code. A completed thread counts with its reply. A thread that is still open moves the ticket to `waiting` (`brief`: "the T3 CLI stopped waiting on it"), so no second attempt starts beside it and its branch stays. A reviewer follows its open thread until it ends. Only a failed or vanished thread, or one the queue cannot find, fails the attempt.
 - A `t3` reviewer (`--review-harness t3`) runs in its own T3 worktree branched from the ticket branch. The queue removes that worktree after reading the verdict.
 
+## Merge gate
+
+Right after a push, GitHub has not attached the checks to the new head yet. The gate waits, without a review or a merge attempt, in these cases:
+
+- The head has no check at all. After 10 minutes the gate goes on, so a repository without CI still merges.
+- A check that the base branch requires (ruleset or branch protection) is not attached yet, even when other checks are green. This wait has no time limit.
+
+When GitHub refuses a merge, the gate reads the PR again. If checks are pending or missing by then, or the branch is behind, the ticket goes back to `pr_open` and costs no attempt. Only a refusal of a PR that still passes the gate counts as a failure.
+
 ## Review gate
 
 All reviewers in `queue.review.reviewers` start at the same time on the PR's head, and their verdicts are judged together: a question from any reviewer escalates, a failed reviewer fails the gate, and otherwise every finding goes into one fix round.

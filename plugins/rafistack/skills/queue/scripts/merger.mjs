@@ -35,6 +35,14 @@ const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING",
 // GitHub sometimes leaves a job of a finished run "in progress" with its conclusion already set; the conclusion wins.
 const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 
+/**
+ * How long a head without any check waits. GitHub attaches checks only after a
+ * push, so "none yet" and "this repo has no CI" look the same at first.
+ */
+export const NO_CHECKS_GRACE_MS = 10 * 60 * 1000;
+
+const checkName = (item) => item.name || item.context || "unnamed-check";
+
 export function classifyChecks(rollup = []) {
   const failing = [];
   const pending = [];
@@ -42,7 +50,7 @@ export function classifyChecks(rollup = []) {
 
   const failingLinks = [];
   for (const item of rollup || []) {
-    const name = item.name || item.context || "unnamed-check";
+    const name = checkName(item);
     const conclusion = String(item.conclusion || item.state || "").toUpperCase();
     const status = String(item.status || "").toUpperCase();
 
@@ -63,9 +71,10 @@ export function classifyChecks(rollup = []) {
 }
 
 /**
- * Pure Merge-Gate decision function for Levels A, B, and C.
+ * Pure Merge-Gate decision function for Levels A, B, and C. `noChecksForMs` is
+ * how long the queue has seen this head without any check.
  */
-export function evaluateMergeGate({ pr, mergeLevel = "B" }) {
+export function evaluateMergeGate({ pr, mergeLevel = "B", noChecksForMs = 0 }) {
   if (!pr) {
     return { action: "fail", reason: "PR could not be loaded", failedCheck: "pr-fetch" };
   }
@@ -123,6 +132,16 @@ export function evaluateMergeGate({ pr, mergeLevel = "B" }) {
     };
   }
 
+  const rollup = pr.statusCheckRollup || [];
+  if (rollup.length === 0 && noChecksForMs < NO_CHECKS_GRACE_MS) {
+    return { action: "wait", reason: "Waiting for checks to start" };
+  }
+  const attached = new Set(rollup.map(checkName));
+  const missing = (pr.requiredChecks || []).filter((name) => !attached.has(name));
+  if (missing.length > 0) {
+    return { action: "wait", reason: `Waiting for required checks to start: ${missing.join(", ")}` };
+  }
+
   if (mergeLevel === "B" && reviewDecision === "REVIEW_REQUIRED") {
     return {
       action: "wait",
@@ -133,19 +152,43 @@ export function evaluateMergeGate({ pr, mergeLevel = "B" }) {
   return { action: "merge", reason: `Merge Level ${mergeLevel} gates passed` };
 }
 
+function ghJson(repoRoot, args) {
+  return JSON.parse(execFileSync("gh", args, { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+}
+
+/** The checks GitHub requires on a base branch, from its rulesets and its classic branch protection. */
+function fetchRequiredChecks({ repoRoot, baseBranch }) {
+  const branch = encodeURIComponent(baseBranch);
+  const read = (path, fallback) => {
+    try {
+      return ghJson(repoRoot, ["api", `repos/{owner}/{repo}/${path}`]);
+    } catch (error) {
+      // GitHub answers 403 or 404 where the plan or the branch has no such rules.
+      const message = String(error.stderr);
+      if (/HTTP 40[34]/.test(message) && !/rate limit/i.test(message)) return fallback;
+      throw error;
+    }
+  };
+  const fromRulesets = read(`rules/branches/${branch}?per_page=100`, [])
+    .filter((rule) => rule.type === "required_status_checks")
+    .flatMap((rule) => rule.parameters.required_status_checks.map((check) => check.context));
+  const fromProtection = read(`branches/${branch}`, {}).protection?.required_status_checks?.contexts || [];
+  return [...new Set([...fromRulesets, ...fromProtection])];
+}
+
 export function fetchPrStatus({ repoRoot, prRef }) {
-  const out = execFileSync(
-    "gh",
-    [
-      "pr",
-      "view",
-      String(prRef),
-      "--json",
-      "number,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid,statusCheckRollup",
-    ],
-    { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-  );
-  return JSON.parse(out);
+  const pr = ghJson(repoRoot, [
+    "pr",
+    "view",
+    String(prRef),
+    "--json",
+    "number,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid,baseRefName,statusCheckRollup",
+  ]);
+  // The rollup lists only checks that exist, so a required one that has not started shows up nowhere but in BLOCKED.
+  if (pr.mergeStateStatus === "BLOCKED" && classifyChecks(pr.statusCheckRollup).pending.length === 0) {
+    pr.requiredChecks = fetchRequiredChecks({ repoRoot, baseBranch: pr.baseRefName });
+  }
+  return pr;
 }
 
 function normalizePathPrefix(rawPath) {
@@ -443,6 +486,17 @@ export function formatEscalationComment({ ticket, reason, failedCheck }) {
     .join("\n");
 }
 
+/** How long the queue has seen this head without any check; the first sight is kept on the ticket. */
+function noChecksFor({ store, ticket, pr, now }) {
+  if (!pr || (pr.statusCheckRollup || []).length > 0) return 0;
+  const { status, noChecks } = store.readTicket(ticket.id);
+  if (noChecks && noChecks.headSha === pr.headRefOid) return now - Date.parse(noChecks.since);
+  store.transitionTicket(ticket.id, status, {
+    noChecks: { headSha: pr.headRefOid, since: new Date(now).toISOString() },
+  });
+  return 0;
+}
+
 export async function processPrSerial({
   store,
   ticket,
@@ -466,8 +520,12 @@ export async function processPrSerial({
   try {
     const mergeLevel = config.queue?.defaultMergeLevel || "B";
     const prRef = ticket.prNumber || ticket.prUrl;
-    const pr = getPr({ repoRoot: store.repoRoot, prRef });
-    const decision = evaluateMergeGate({ pr, mergeLevel });
+    const readGate = () => {
+      const pr = getPr({ repoRoot: store.repoRoot, prRef });
+      const noChecksForMs = noChecksFor({ store, ticket, pr, now: (deps.now || Date.now)() });
+      return { pr, decision: evaluateMergeGate({ pr, mergeLevel, noChecksForMs }) };
+    };
+    const { pr, decision } = readGate();
 
     if (decision.action === "already_merged") {
       const updated = store.transitionTicket(ticket.id, "merged", {
@@ -576,6 +634,12 @@ export async function processPrSerial({
       try {
         doMerge({ repoRoot: store.repoRoot, prNumber: pr.number, headSha: pr.headRefOid });
       } catch (error) {
+        // The review gate can take minutes, so the PR may have changed since the gate read it.
+        const { decision: current } = readGate();
+        if (current.action !== "merge") {
+          const updated = store.transitionTicket(ticket.id, "pr_open");
+          return { status: "waiting", reason: current.reason, ticket: updated };
+        }
         return await handleFailure({
           store,
           ticket: store.readTicket(ticket.id),
