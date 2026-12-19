@@ -88,6 +88,7 @@ A `t3` reviewer settles its own thread when its verdict is written, so finished 
 `start` without `--once` checks every `--poll-seconds` (default 30). Each cycle answers polled T3 threads, then dispatches merge gates, fix rounds and new workers as jobs and returns without waiting for them. A slow worker or reviewer therefore never holds up another ticket's merge. Merge gates still run one at a time. `start --once` keeps waiting for everything it started.
 
 - Stop gracefully with `pause`: no new workers start, running ones finish, and their PRs still go through the merge gate. Then `resume`.
+- An error in a cycle, such as a tracker that cannot be reached, does not end the loop. The loop logs `cycle failed` and tries again after `--poll-seconds`, then after twice as long each time, up to 5 minutes. A missing or rejected `LINEAR_API_KEY` at start ends it.
 - Ctrl-C (or SIGTERM) stops the loop after the current cycle. Workers run in their own process group, so they keep running, and the loop waits for them before it exits.
 - A loop that dies without that wait loses nothing on the `t3` harness. The queue stores each worker's thread id as soon as the thread exists, and the next `start` hands every started worker or fix round it does not run itself to the thread poller, which picks up the result when the thread finishes. Run one loop per repository at a time; `plan` and `brief` change no ticket, so they are safe beside a running loop.
 

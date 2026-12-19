@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
+import { setTimeout as sleepFor } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -10,7 +11,7 @@ import {
 } from "../../setup/scripts/setup-repo.mjs";
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, settleJobs, tickOnce } from "./runner.mjs";
 import { QueueStore, resolveQueueStateDir } from "./state.mjs";
-import { createTracker } from "./tracker.mjs";
+import { ConfigError, createTracker } from "./tracker.mjs";
 import { parseT3Model } from "./worker.mjs";
 
 const USAGE = `Usage: rafistack-queue <command> [options]
@@ -173,9 +174,13 @@ function applyCliOverrides(config, opts) {
   return next;
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The longest pause between cycles that fail in a row; the first one waits the normal poll time, each next one twice as long. */
+const MAX_ERROR_PAUSE_MS = 5 * 60 * 1000;
 
-export async function main(argv) {
+/** Sleeps until the time is up or the loop is told to stop. */
+const sleepUnlessStopped = (ms, signal) => sleepFor(ms, undefined, { signal }).catch(() => {});
+
+export async function main(argv, { sleep = sleepUnlessStopped } = {}) {
   const { command, opts } = parseArgs(argv);
   if (command === "help") {
     console.log(USAGE);
@@ -274,10 +279,8 @@ export async function main(argv) {
       return 0;
     }
 
-    let stopping = false;
-    const onStop = () => {
-      stopping = true;
-    };
+    const stop = new AbortController();
+    const onStop = () => stop.abort();
     process.on("SIGINT", onStop);
     process.on("SIGTERM", onStop);
 
@@ -287,17 +290,37 @@ export async function main(argv) {
     const pollMs = Math.max(5, Number(opts.pollSeconds) || 30) * 1000;
     // Workers, fix rounds and merge gates run as jobs, so a cycle never waits for one.
     const jobs = createJobs();
-    while (!stopping) {
-      const result = await tickOnce({
-        store,
-        tracker,
-        config,
-        dryRun: false,
-        maxRetries: opts.maxRetries,
-        jobs,
-      });
+    let completedCycle = false;
+    let failedInARow = 0;
+    while (!stop.signal.aborted) {
+      let result = null;
+      let pauseMs = pollMs;
+      try {
+        result = await tickOnce({
+          store,
+          tracker,
+          config,
+          dryRun: false,
+          maxRetries: opts.maxRetries,
+          jobs,
+        });
+        completedCycle = true;
+        failedInARow = 0;
+      } catch (error) {
+        if (error instanceof ConfigError && !completedCycle) throw error;
+        // Tickets live on disk and jobs keep running, so the next cycle picks up where this one failed.
+        pauseMs = Math.max(pollMs, Math.min(pollMs * 2 ** failedInARow++, MAX_ERROR_PAUSE_MS));
+        const cause = error?.cause?.message ? ` (${error.cause.message})` : "";
+        console.error(
+          `[${new Date().toISOString()}] cycle failed: ${String(error?.message || error).slice(0, 400)}${cause}; next try in ${pauseMs / 1000} s`,
+        );
+      }
       for (const { id, error } of jobs.errors.splice(0)) {
         console.error(`[${new Date().toISOString()}] job for ${id} failed: ${error}`);
+      }
+      if (!result) {
+        await sleep(pauseMs, stop.signal);
+        continue;
       }
       const report = buildStatusReport({ store, config });
       if (opts.json) {
@@ -318,8 +341,7 @@ export async function main(argv) {
         console.log("Queue drained: no runnable or in-flight tickets remain.");
         break;
       }
-      if (stopping) break;
-      await sleep(pollMs);
+      await sleep(pauseMs, stop.signal);
     }
     if (jobs.running.size > 0) {
       console.log(`Waiting for ${jobs.running.size} running job(s) to finish: ${[...jobs.running.keys()].join(", ")}`);
