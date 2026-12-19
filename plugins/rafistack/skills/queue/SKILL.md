@@ -76,7 +76,8 @@ When a reviewer requests changes, CI fails on the PR, or the queue's rebase onto
 
 1. The queue sends the findings to the worker thread that owns the ticket (`t3 thread send --wait`): each reviewer's findings, the failing CI checks with their job links, or the rebase conflict. The worker fixes them on the same branch and pushes. It opens no new PR.
 2. The ticket returns to `pr_open`. Once CI is green again, only the reviewers that requested changes review the new head. A `t3` reviewer does it in its own thread, with its kept worktree moved to the new head. Reviewers that approved keep their approval.
-3. Reviews, CI and rebases share one budget of `queue.review.maxFixRounds` rounds (default 3). When it is used up, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding (or a CI failure does not come from its PR), the ticket escalates to `needs-human` with its findings kept for `resume --fix`.
+3. Reviews, CI and rebases share one budget of `queue.review.maxFixRounds` rounds (default 3). When it is used up, or when the worker ends its reply with `REVIEW_FIX=DECLINED` because it disagrees with a finding, the ticket escalates to `needs-human` with its findings kept for `resume --fix`.
+4. A worker also declines a CI failure that does not come from its PR, such as a network error or a flaky test. If it pushed nothing, the ticket returns to `pr_open` and the queue re-runs the failed jobs once for that head, after the CI run is complete. The ticket keeps this state, so a loop restart does not lose it. The ticket escalates as `review-fix-declined` when the head fails again after its re-run, when the failed check is not from GitHub Actions, or when GitHub refuses the re-run. The escalation names the reason.
 
 `brief` shows the round as `fix round <n>/<max>`. Other worker harnesses keep the old behavior: a failure costs a worker attempt.
 

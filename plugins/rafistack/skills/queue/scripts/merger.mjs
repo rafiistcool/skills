@@ -191,6 +191,15 @@ export function fetchPrStatus({ repoRoot, prRef }) {
   return pr;
 }
 
+/** Whether a GitHub Actions run still works, and which attempt it is on. */
+export function fetchCiRun({ repoRoot, runId }) {
+  return ghJson(repoRoot, ["run", "view", runId, "--json", "status,attempt"]);
+}
+
+export function rerunFailedJobs({ repoRoot, runId }) {
+  execFileSync("gh", ["run", "rerun", runId, "--failed"], { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
 function normalizePathPrefix(rawPath) {
   return String(rawPath || "")
     .replace(/\\/g, "/")
@@ -668,6 +677,9 @@ export async function processPrSerial({
       return { status: "merged", ticket: updated };
     }
 
+    if (decision.kind === "ci" && ticket.ciRerun?.headSha === pr.headRefOid) {
+      return await rerunDeclinedCi({ store, ticket, issue, config, tracker, decision, deps });
+    }
     if (decision.kind === "ci") {
       return await sendBackToWorker({
         store,
@@ -694,17 +706,73 @@ export async function processPrSerial({
   }
 }
 
+/**
+ * The worker declined this head's CI failure as not its PR's fault, so the queue
+ * re-runs the failed jobs, once per Actions run. GitHub refuses that while a run
+ * still works, so the ticket stays in `pr_open` and each gate pass comes back here
+ * until the runs are complete. A run that fails again after its re-run, or that
+ * the queue cannot re-run, escalates with the worker's reason.
+ */
+async function rerunDeclinedCi({ store, ticket, issue, config, tracker, decision, deps }) {
+  const getRun = deps.fetchCiRun || fetchCiRun;
+  const rerun = deps.rerunFailedJobs || rerunFailedJobs;
+  const { declined } = ticket.ciRerun;
+  const attempts = { ...ticket.ciRerun.attempts };
+  const escalate = (why) =>
+    handleFailure({
+      store,
+      ticket,
+      issue,
+      config,
+      tracker,
+      reason: `${why}\n${declined}`,
+      failedCheck: "review-fix-declined",
+      allowRetry: false,
+    });
+
+  const runIds = new Set();
+  for (const { name, url } of decision.failingChecks) {
+    const runId = /\/actions\/runs\/(\d+)/.exec(url || "")?.[1];
+    if (!runId) return await escalate(`The queue cannot re-run "${name}", which is no GitHub Actions check.`);
+    runIds.add(runId);
+  }
+  const runs = [...runIds].map((runId) => ({ runId, ...getRun({ repoRoot: store.repoRoot, runId }) }));
+  if (runs.some((run) => run.status !== "completed")) {
+    return { status: "waiting", reason: "Waiting for the CI run to finish" };
+  }
+  if (runs.some((run) => run.attempt > attempts[run.runId])) {
+    return await escalate(`The queue re-ran the failed jobs once, and they failed again. ${decision.reason}`);
+  }
+  for (const { runId, attempt } of runs.filter((run) => !(run.runId in attempts))) {
+    try {
+      rerun({ repoRoot: store.repoRoot, runId });
+    } catch (error) {
+      const message = String(error.stderr || error.message).trim();
+      // `gh` words GitHub's 403 this way; anything else may be the network, so the next gate pass tries again.
+      if (!/cannot be rerun/.test(message) || /rate limit/i.test(message)) throw error;
+      return await escalate(`GitHub refused to re-run the failed jobs: ${message.slice(0, 400)}`);
+    }
+    attempts[runId] = attempt;
+    store.transitionTicket(ticket.id, "pr_open", {
+      ciRerun: { ...ticket.ciRerun, attempts },
+      lastError: `Worker declined the CI failure; the queue re-ran the failed jobs of run ${runId}`,
+    });
+  }
+  return { status: "waiting", reason: "Waiting for the re-run of the failed CI jobs" };
+}
+
 /** What a worker thread needs to fix a red CI run on its PR. */
 function ciFinding({ decision, pr }) {
   const lines = (decision.failingChecks || []).map((c) => `- ${c.name}${c.url ? `: ${c.url}` : ""}`);
   return {
     source: "ci",
     label: "CI",
+    headSha: pr?.headRefOid || null,
     details: [
       `These checks failed on PR #${pr?.number || "unknown"} at \`${String(pr?.headRefOid || "").slice(0, 12)}\`:`,
       ...lines,
       "Read each failed job's log (`gh run view --job <job-id> --log-failed`), find the cause, and fix it with a test where it is a bug.",
-      "When the failure does not come from this PR (a flaky test, a broken base branch), change no code for it: say so with the evidence and end your reply with `REVIEW_FIX=DECLINED`.",
+      "When the failure does not come from this PR (a flaky test, a broken base branch), change no code for it: say so with the evidence and end your reply with `REVIEW_FIX=DECLINED`. The queue then re-runs the failed jobs.",
     ].join("\n"),
   };
 }
