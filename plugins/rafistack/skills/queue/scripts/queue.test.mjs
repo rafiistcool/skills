@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
-import { evaluateMergeGate, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
+import { evaluateMergeGate, fetchPrStatus, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
@@ -1263,15 +1263,16 @@ function fixLoopFixture({ prefix, rollupFor, mergeStateFor = () => "CLEAN", fixR
     markMerged: async () => {},
     markNeedsHuman: async (issue) => state.escalated.push(issue),
   };
+  const tick = () => tickOnce({ store, tracker, config, maxRetries: 2, deps });
   const tickUntilSettled = async () => {
     for (let i = 0; i < 6; i++) {
-      await tickOnce({ store, tracker, config, maxRetries: 2, deps });
+      await tick();
       const status = store.readTicket("ENG-5").status;
       if (status === "merged" || status === "needs_human") return status;
     }
     return store.readTicket("ENG-5").status;
   };
-  return { dir, store, config, deps, state, tickUntilSettled };
+  return { dir, store, config, deps, state, tick, tickUntilSettled };
 }
 
 const GREEN = [{ name: "ci-ok", status: "COMPLETED", conclusion: "SUCCESS" }];
@@ -1689,6 +1690,151 @@ test("a check that reports a passing conclusion counts as passed even when GitHu
 
   const running = { ...pr, statusCheckRollup: [{ name: "Branch rules", status: "IN_PROGRESS", conclusion: "" }] };
   assert.equal(evaluateMergeGate({ pr: running, mergeLevel: "B" }).action, "wait", "a check without a conclusion still runs");
+});
+
+test("a head without any check waits for CI to start, and a repo without CI still merges", async () => {
+  const f = fixLoopFixture({ prefix: "rafistack-q-no-checks-", rollupFor: () => [] });
+  let now = Date.parse("2026-12-18T12:00:00Z");
+  const reviewed = [];
+  const { spawnReviewerProcess } = f.deps;
+  f.deps.now = () => now;
+  f.deps.spawnReviewerProcess = (args) => {
+    reviewed.push(f.state.head);
+    return spawnReviewerProcess(args);
+  };
+  try {
+    await f.tick();
+    now += 9 * 60_000;
+    await f.tick();
+    assert.equal(f.store.readTicket("ENG-5").status, "pr_open");
+    assert.deepEqual(reviewed, [], "no review starts before CI had its chance");
+
+    // A new push starts the wait again.
+    f.state.head = "sha-2";
+    now += 2 * 60_000;
+    await f.tick();
+    assert.equal(f.store.readTicket("ENG-5").status, "pr_open");
+    assert.deepEqual(f.state.merged, []);
+
+    now += 10 * 60_000;
+    await f.tick();
+    assert.equal(f.store.readTicket("ENG-5").status, "merged");
+    assert.deepEqual(f.state.merged, ["sha-2"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+/** Puts a `gh` on PATH that answers like GitHub does for PR 1762 while only its Dependabot check is attached. */
+function withFakeGh(dir, { rules, branch }, run) {
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  const pr = {
+    number: 1762,
+    state: "OPEN",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "BLOCKED",
+    reviewDecision: "",
+    headRefOid: "667badb",
+    baseRefName: "release/v0.23",
+    statusCheckRollup: [{ name: ".github/dependabot.yml", status: "COMPLETED", conclusion: "SUCCESS" }],
+  };
+  writeFileSync(
+    join(bin, "gh"),
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+const answers = ${JSON.stringify({
+      pr,
+      "repos/{owner}/{repo}/rules/branches/release%2Fv0.23": rules,
+      "repos/{owner}/{repo}/branches/release%2Fv0.23": branch,
+    })};
+const answer = args[0] === "pr" ? answers.pr : answers[args[1].split("?")[0]];
+if (!answer || answer.http) {
+  process.stderr.write("gh: refused (HTTP " + (answer ? answer.http : 500) + ")");
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify(answer));
+`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    return run();
+  } finally {
+    process.env.PATH = path;
+  }
+}
+
+test("a required check that GitHub has not attached yet holds the gate, even when other checks are green", () => {
+  const dir = makeTempDir("rafistack-q-required-");
+  const gate = (answers) =>
+    withFakeGh(dir, answers, () => evaluateMergeGate({ pr: fetchPrStatus({ repoRoot: dir, prRef: 1762 }), mergeLevel: "B" }));
+  const ruleset = [
+    { type: "deletion" },
+    { type: "required_status_checks", parameters: { required_status_checks: [{ context: "ci-ok", integration_id: 15368 }] } },
+  ];
+  const unprotected = { protection: { enabled: false, required_status_checks: { contexts: [] } } };
+  try {
+    const fromRuleset = gate({ rules: ruleset, branch: unprotected });
+    assert.equal(fromRuleset.action, "wait");
+    assert.match(fromRuleset.reason, /ci-ok/);
+
+    // Classic branch protection, on a plan without rulesets.
+    const classic = { protection: { enabled: true, required_status_checks: { contexts: ["ci-ok"] } } };
+    assert.equal(gate({ rules: { http: 403 }, branch: classic }).action, "wait");
+
+    // Blocked for another reason: the merge is tried, and GitHub's refusal escalates as before.
+    assert.equal(gate({ rules: [], branch: unprotected }).action, "merge");
+    // An answer GitHub could not give is no "nothing required".
+    assert.throws(() => gate({ rules: { http: 502 }, branch: unprotected }), /HTTP 502/);
+    assert.throws(() => gate({ rules: { http: "403: API rate limit exceeded" }, branch: unprotected }), /rate limit/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a merge GitHub refuses while checks still run waits for them and costs no attempt", async () => {
+  const refusal = Object.assign(new Error("Command failed: gh pr merge"), {
+    stderr: "X Pull request acme/repo#5 is not mergeable: the base branch policy prohibits the merge.",
+  });
+  const running = [{ name: "Rust tests", status: "IN_PROGRESS", conclusion: "" }];
+  let rollup = GREEN;
+  const f = fixLoopFixture({ prefix: "rafistack-q-refused-", rollupFor: () => rollup });
+  const merge = f.deps.mergePrByHead;
+  f.deps.mergePrByHead = () => {
+    rollup = running;
+    throw refusal;
+  };
+  try {
+    await f.tick();
+    const waiting = f.store.readTicket("ENG-5");
+    assert.equal(waiting.status, "pr_open");
+    assert.equal(waiting.attempt, 1);
+    assert.deepEqual(f.state.fixes, [], "no worker starts");
+
+    rollup = GREEN;
+    f.deps.mergePrByHead = merge;
+    assert.equal(await f.tickUntilSettled(), "merged");
+    assert.deepEqual(f.state.merged, ["sha-1"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a merge GitHub refuses although every check passed still fails the ticket", async () => {
+  const f = fixLoopFixture({ prefix: "rafistack-q-refused-green-", rollupFor: () => GREEN });
+  f.deps.mergePrByHead = () => {
+    throw Object.assign(new Error("Command failed: gh pr merge"), { stderr: "the base branch policy prohibits the merge" });
+  };
+  try {
+    await f.tick();
+    assert.equal(f.store.readTicket("ENG-5").status, "retrying");
+    assert.equal(f.store.readTicket("ENG-5").lastFailedCheck, "gh-pr-merge");
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
 });
 
 // `t3 thread start|send --wait` exits 130 without its result line when its stream to the T3 server is cut.
