@@ -17,6 +17,7 @@ import {
   buildReviewPrompt,
   buildRuntimeInvocation,
   buildWorkerPrompt,
+  declinedReviewFix,
   extractPrUrl,
   parseReviewVerdict,
   parseT3Result,
@@ -125,6 +126,13 @@ test("normalizeLinearIssues maps both relations and inverseRelations blocking ed
   assert.deepEqual(normalized[0].blockedBy, []);
   assert.deepEqual(normalized[1].blockedBy, ["ENG-1"]);
   assert.equal(normalized[1].specId, "ENG-0");
+});
+
+test("a fix round declines only with the marker on its own line", () => {
+  assert.equal(declinedReviewFix("The checkout hung, nothing in this PR.\nREVIEW_FIX=DECLINED"), true);
+  assert.equal(declinedReviewFix("Wrong finding.\n\n`REVIEW_FIX=DECLINED`\nPR_URL=https://github.com/acme/repo/pull/1"), true);
+  assert.equal(declinedReviewFix("Fixed and pushed, so I'm not ending with `REVIEW_FIX=DECLINED`.\nPR_URL=https://github.com/acme/repo/pull/1"), false);
+  assert.equal(declinedReviewFix(null), false);
 });
 
 test("createLocalTracker parses /to-tickets markdown files and updates status", async () => {

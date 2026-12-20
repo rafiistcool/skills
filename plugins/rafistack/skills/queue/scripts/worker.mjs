@@ -297,9 +297,13 @@ export function buildRereviewPrompt({ ticket, baseRef, pr }) {
   ].join("\n");
 }
 
-/** True when the worker's reply to a review fix round declines the findings. */
+/**
+ * True when the worker's reply to a review fix round declines the findings.
+ * Only the marker on its own line counts: a reply that fixed the findings may
+ * name it, as in "I am not ending with `REVIEW_FIX=DECLINED`".
+ */
 export function declinedReviewFix(text) {
-  return /REVIEW_FIX=DECLINED/.test(String(text || ""));
+  return /^[\s>*_`-]*REVIEW_FIX=DECLINED[\s.*_`]*$/m.test(String(text || ""));
 }
 
 /**
