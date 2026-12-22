@@ -198,7 +198,8 @@ export function fetchPrStatus({ repoRoot, prRef }) {
   // The rollup lists only checks that exist, so a required one that has not started shows up nowhere but in BLOCKED.
   // Without any check, the required ones also tell a repo whose CI has not started from one without CI.
   const noChecks = (pr.statusCheckRollup || []).length === 0;
-  if (noChecks || (pr.mergeStateStatus === "BLOCKED" && classifyChecks(pr.statusCheckRollup).pending.length === 0)) {
+  const mayMissChecks = pr.mergeStateStatus === "BLOCKED" || pr.mergeStateStatus === "BEHIND";
+  if (noChecks || (mayMissChecks && classifyChecks(pr.statusCheckRollup).pending.length === 0)) {
     pr.requiredChecks = fetchRequiredChecks({ repoRoot, baseBranch: pr.baseRefName });
   }
   return pr;
@@ -332,11 +333,22 @@ export async function runRepoVerificationCommands({ worktreePath, config = null,
 /**
  * Rebases a ticket branch and pushes it. With `ciVerifies` the PR's CI judges
  * the new head, so neither the local commands nor the repo's pre-push hook
- * test the same commit a second time here.
+ * test the same commit a second time here. `sameDiff` in the result says that
+ * the branch was at `reviewedHeadSha` and the rebase left its own diff as it
+ * was, so the review still holds for the new head.
  */
-export async function rebaseAndPushWorktree({ worktreePath, branch, baseRef, config = null, commands = null, ciVerifies = false }) {
+export async function rebaseAndPushWorktree({
+  worktreePath,
+  branch,
+  baseRef,
+  config = null,
+  commands = null,
+  ciVerifies = false,
+  reviewedHeadSha = null,
+}) {
   const remoteBranch = baseRef.startsWith("origin/") ? baseRef.slice("origin/".length) : baseRef;
   execFileSync("git", ["-C", worktreePath, "fetch", "origin", remoteBranch], { stdio: "pipe" });
+  const reviewedDiff = reviewedHeadSha && headOf(worktreePath) === reviewedHeadSha ? diffId({ worktreePath, baseRef }) : null;
   try {
     execFileSync("git", ["-C", worktreePath, "rebase", baseRef], { stdio: "pipe" });
   } catch (error) {
@@ -360,11 +372,21 @@ export async function rebaseAndPushWorktree({ worktreePath, branch, baseRef, con
 
   const skipHook = ciVerifies ? ["--no-verify"] : [];
   await runCommand("git", ["-C", worktreePath, "push", "--force-with-lease", ...skipHook, "origin", branch]);
-  const headSha = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
-    encoding: "utf8",
+  return { ok: true, headSha: headOf(worktreePath), sameDiff: reviewedDiff !== null && diffId({ worktreePath, baseRef }) === reviewedDiff };
+}
+
+function headOf(worktreePath) {
+  return execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+/** Identifies what a branch changes against its base: every changed line and its context, but not its line numbers. */
+function diffId({ worktreePath, baseRef }) {
+  const diff = execFileSync("git", ["-C", worktreePath, "diff", "--binary", "--full-index", `${baseRef}...HEAD`], {
     stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
-  return { ok: true, headSha };
+    maxBuffer: Infinity,
+  });
+  const id = execFileSync("git", ["-C", worktreePath, "patch-id", "--verbatim"], { input: diff, encoding: "utf8", stdio: "pipe" });
+  return id.split(" ")[0];
 }
 
 export function mergePrByHead({ repoRoot, prNumber, headSha }) {
@@ -524,6 +546,65 @@ export function formatEscalationComment({ ticket, reason, failedCheck }) {
     .join("\n");
 }
 
+function mergeLevelOf(config) {
+  return config.queue?.defaultMergeLevel || "B";
+}
+
+function needsReview(config) {
+  const review = config.queue?.review;
+  return mergeLevelOf(config) === "B" && Boolean(review?.reviewers?.length) && review.mode !== "none";
+}
+
+/**
+ * Reviews a PR as soon as its own CI is green, also while it is behind its
+ * base. It holds no merge lock, so reviews run beside each other and beside
+ * merges. Returns whether the ticket may go on to the merge gate; otherwise
+ * the review already moved it on (a fix round, a retry or an escalation).
+ */
+export async function reviewReadyPr({ store, ticket, issue, config, baseRef, tracker, deps = {} }) {
+  if (!needsReview(config) || ticket.reviewedHeadSha) return true;
+  const getPr = deps.fetchPrStatus || fetchPrStatus;
+  const reviewGate = deps.runQueueReviewGate || runQueueReviewGate;
+
+  const pr = getPr({ repoRoot: store.repoRoot, prRef: ticket.prNumber || ticket.prUrl });
+  const noChecksForMs = noChecksFor({ store, ticket, pr, now: (deps.now || Date.now)() });
+  const ownBase = pr?.mergeStateStatus === "BEHIND" ? { ...pr, mergeStateStatus: "CLEAN" } : pr;
+  if (evaluateMergeGate({ pr: ownBase, mergeLevel: "B", noChecksForMs }).action !== "merge") return true;
+
+  const reviewResult = await reviewGate({ store, ticket, issue, pr, baseRef, config, deps });
+  if (reviewResult.changesRequested) {
+    await handleChangesRequested({ store, ticket: store.readTicket(ticket.id), issue, config, tracker, reviewResult, deps });
+    return false;
+  }
+  if (!reviewResult.ok) {
+    await handleFailure({
+      store,
+      ticket: store.readTicket(ticket.id),
+      issue,
+      config,
+      tracker,
+      reason: reviewResult.reason,
+      failedCheck: reviewResult.failedCheck,
+      // A reviewer's question is no fault of the worker, so it costs no worker attempt.
+      allowRetry: !reviewResult.escalate,
+    });
+    return false;
+  }
+  store.transitionTicket(ticket.id, "pr_open", {
+    reviewedHeadSha: reviewResult.reviewedHeadSha || pr.headRefOid,
+    reviewFindings: null,
+    rereview: [],
+  });
+  return true;
+}
+
+/** Reviews a PR when it is ready for that, then takes it through the merge gate. */
+export async function processPr({ ticket, ...gate }) {
+  const goOn = await reviewReadyPr({ ...gate, ticket });
+  const current = gate.store.readTicket(ticket.id);
+  return goOn ? await processPrSerial({ ...gate, ticket: current }) : { status: current.status, ticket: current };
+}
+
 /** How long the queue has seen this head without any check; the first sight is kept on the ticket. */
 function noChecksFor({ store, ticket, pr, now }) {
   if (!pr || (pr.statusCheckRollup || []).length > 0) return 0;
@@ -537,14 +618,15 @@ function noChecksFor({ store, ticket, pr, now }) {
 
 /**
  * With a base branch that requires up-to-date PRs, each merge puts every other
- * PR behind. A PR that is up to date and only waits for its checks therefore
- * has the turn: the others rebase after it, once, instead of after every merge.
+ * PR behind. A reviewed PR that is up to date and only waits for its checks
+ * therefore has the turn: the others rebase after it, once, instead of after
+ * every merge. A PR the queue has rebased keeps its turn through a new review.
  */
-function updateMergeTurn({ store, ticket, pr, decision, now }) {
+function updateMergeTurn({ store, ticket, pr, decision, approved, now }) {
   const headSha = pr?.headRefOid;
   const { status, mergeTurn } = store.readTicket(ticket.id);
   if (decision.action === "merge" || decision.takesTurn) {
-    if (mergeTurn?.headSha === headSha) return;
+    if (mergeTurn?.headSha === headSha || !approved) return;
     store.transitionTicket(ticket.id, status, { mergeTurn: { headSha, since: new Date(now).toISOString() } });
   } else if (mergeTurn && (decision.action !== "wait" || mergeTurn.headSha !== headSha)) {
     store.transitionTicket(ticket.id, status, { mergeTurn: null });
@@ -575,10 +657,9 @@ export async function processPrSerial({
   const rebase = deps.rebaseAndPushWorktree || rebaseAndPushWorktree;
   const doMerge = deps.mergePrByHead || mergePrByHead;
   const removeWorktree = deps.cleanupWorktree || cleanupWorktree;
-  const reviewGate = deps.runQueueReviewGate || runQueueReviewGate;
 
   try {
-    const mergeLevel = config.queue?.defaultMergeLevel || "B";
+    const mergeLevel = mergeLevelOf(config);
     const prRef = ticket.prNumber || ticket.prUrl;
     const readGate = () => {
       const pr = getPr({ repoRoot: store.repoRoot, prRef });
@@ -587,7 +668,12 @@ export async function processPrSerial({
     };
     const { pr, decision } = readGate();
     const now = (deps.now || Date.now)();
-    updateMergeTurn({ store, ticket, pr, decision, now });
+    if (ticket.reviewedHeadSha && pr?.headRefOid && ticket.reviewedHeadSha !== pr.headRefOid) {
+      // Someone pushed after the review, so the next cycle reviews the new head.
+      ticket = store.transitionTicket(ticket.id, ticket.status, { reviewedHeadSha: null });
+    }
+    const approved = !needsReview(config) || Boolean(ticket.reviewedHeadSha);
+    updateMergeTurn({ store, ticket, pr, decision, approved, now });
 
     if (decision.action === "already_merged") {
       const updated = store.transitionTicket(ticket.id, "merged", {
@@ -623,6 +709,7 @@ export async function processPrSerial({
 
     if (decision.action === "rebase") {
       // A conflict goes to its worker right away; a branch that is only behind waits for its turn.
+      if (!decision.conflicting && !approved) return { status: "waiting", reason: "Behind base; rebases once it is reviewed" };
       const ahead = decision.conflicting ? null : ticketWithMergeTurn({ store, exceptId: ticket.id, now });
       if (ahead) return { status: "waiting", reason: `Behind base; rebases after ${ahead.id}, which is up to date` };
 
@@ -640,6 +727,7 @@ export async function processPrSerial({
           baseRef,
           config,
           commands: config.commands,
+          reviewedHeadSha: ticket.reviewedHeadSha,
           ciVerifies: (pr.statusCheckRollup || []).length > 0 || (pr.requiredChecks || []).length > 0,
         });
       } catch (error) {
@@ -661,11 +749,11 @@ export async function processPrSerial({
           failedCheck: rebased.failedCheck,
         });
       }
-      // Return to pr_open so CI and review gate run on the freshly rebased head SHA before merging.
+      // Back to pr_open: CI judges the rebased head before the merge, and the reviewers do when its diff is a different one.
       const updated = store.transitionTicket(ticket.id, "pr_open", {
         headSha: rebased.headSha,
         mergeTurn: { headSha: rebased.headSha, since: new Date(now).toISOString() },
-        reviewedHeadSha: null,
+        reviewedHeadSha: rebased.sameDiff ? rebased.headSha : null,
         lastError: null,
         lastFailedCheck: null,
       });
@@ -673,32 +761,7 @@ export async function processPrSerial({
     }
 
     if (decision.action === "merge") {
-      if (mergeLevel === "B") {
-        const reviewResult = await reviewGate({ store, ticket, issue, pr, baseRef, config, deps });
-        if (reviewResult.changesRequested) {
-          return await handleChangesRequested({ store, ticket: store.readTicket(ticket.id), issue, config, tracker, reviewResult, deps });
-        }
-        if (!reviewResult.ok) {
-          return await handleFailure({
-            store,
-            ticket: store.readTicket(ticket.id),
-            issue,
-            config,
-            tracker,
-            reason: reviewResult.reason,
-            failedCheck: reviewResult.failedCheck,
-            // A reviewer's question is no fault of the worker, so it costs no worker attempt.
-            allowRetry: !reviewResult.escalate,
-          });
-        }
-        if (reviewResult.reviewedHeadSha) {
-          ticket = store.transitionTicket(ticket.id, "pr_open", {
-            reviewedHeadSha: reviewResult.reviewedHeadSha,
-            reviewFindings: null,
-            rereview: [],
-          });
-        }
-      }
+      if (!approved) return { status: "waiting", reason: "Waiting for the review of this head" };
 
       store.transitionTicket(ticket.id, "merging", {
         prUrl: pr.url || ticket.prUrl,
@@ -708,7 +771,7 @@ export async function processPrSerial({
       try {
         doMerge({ repoRoot: store.repoRoot, prNumber: pr.number, headSha: pr.headRefOid });
       } catch (error) {
-        // The review gate can take minutes, so the PR may have changed since the gate read it.
+        // The PR may have changed since the gate read it.
         const { decision: current } = readGate();
         if (current.action !== "merge") {
           const updated = store.transitionTicket(ticket.id, "pr_open");
