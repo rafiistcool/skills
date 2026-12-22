@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { promisify } from "node:util";
 
 import {
   buildReviewPrompt,
@@ -40,6 +41,12 @@ const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
  * push, so "none yet" and "this repo has no CI" look the same at first.
  */
 export const NO_CHECKS_GRACE_MS = 10 * 60 * 1000;
+
+/**
+ * How long an up-to-date PR keeps the other PRs from being rebased while its
+ * checks run. The limit frees them from a CI run that never ends.
+ */
+export const MERGE_TURN_MS = 45 * 60 * 1000;
 
 const checkName = (item) => item.name || item.context || "unnamed-check";
 
@@ -118,13 +125,17 @@ export function evaluateMergeGate({ pr, mergeLevel = "B", noChecksForMs = 0 }) {
   if (mergeable === "CONFLICTING" || mergeState === "DIRTY" || mergeState === "BEHIND") {
     return {
       action: "rebase",
+      conflicting: mergeable === "CONFLICTING" || mergeState === "DIRTY",
       reason: `PR branch is ${mergeable === "CONFLICTING" || mergeState === "DIRTY" ? "conflicting" : "behind base"}`,
     };
   }
 
+  // GitHub reports UNKNOWN for a moment after every push, so it does not say yet whether the branch is behind.
+  const upToDate = mergeable !== "UNKNOWN" && mergeState !== "UNKNOWN";
   if (mergeable === "UNKNOWN" || checks.pending.length > 0) {
     return {
       action: "wait",
+      takesTurn: upToDate,
       reason:
         checks.pending.length > 0
           ? `Waiting for checks: ${checks.pending.join(", ")}`
@@ -134,12 +145,12 @@ export function evaluateMergeGate({ pr, mergeLevel = "B", noChecksForMs = 0 }) {
 
   const rollup = pr.statusCheckRollup || [];
   if (rollup.length === 0 && noChecksForMs < NO_CHECKS_GRACE_MS) {
-    return { action: "wait", reason: "Waiting for checks to start" };
+    return { action: "wait", takesTurn: upToDate, reason: "Waiting for checks to start" };
   }
   const attached = new Set(rollup.map(checkName));
   const missing = (pr.requiredChecks || []).filter((name) => !attached.has(name));
   if (missing.length > 0) {
-    return { action: "wait", reason: `Waiting for required checks to start: ${missing.join(", ")}` };
+    return { action: "wait", takesTurn: upToDate, reason: `Waiting for required checks to start: ${missing.join(", ")}` };
   }
 
   if (mergeLevel === "B" && reviewDecision === "REVIEW_REQUIRED") {
@@ -185,7 +196,9 @@ export function fetchPrStatus({ repoRoot, prRef }) {
     "number,url,state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid,baseRefName,statusCheckRollup",
   ]);
   // The rollup lists only checks that exist, so a required one that has not started shows up nowhere but in BLOCKED.
-  if (pr.mergeStateStatus === "BLOCKED" && classifyChecks(pr.statusCheckRollup).pending.length === 0) {
+  // Without any check, the required ones also tell a repo whose CI has not started from one without CI.
+  const noChecks = (pr.statusCheckRollup || []).length === 0;
+  if (noChecks || (pr.mergeStateStatus === "BLOCKED" && classifyChecks(pr.statusCheckRollup).pending.length === 0)) {
     pr.requiredChecks = fetchRequiredChecks({ repoRoot, baseBranch: pr.baseRefName });
   }
   return pr;
@@ -293,13 +306,20 @@ export function getChangedFiles({ worktreePath, baseRef }) {
   }
 }
 
-export function runRepoVerificationCommands({ worktreePath, config = null, commands = null, changedFiles = null }) {
+/** Runs a command without holding up the loop, which has other workers and tickets to serve meanwhile. */
+function runCommand(file, args, options = {}) {
+  // Node kills a command that prints more than maxBuffer, 1 MiB by default, which would fail a green check.
+  const running = promisify(execFile)(file, args, { encoding: "utf8", maxBuffer: Infinity, ...options });
+  running.child.stdin?.end();
+  return running;
+}
+
+export async function runRepoVerificationCommands({ worktreePath, config = null, commands = null, changedFiles = null }) {
   const selected = selectVerificationCommands({ config, commands, changedFiles });
   const ran = [];
   for (const item of selected) {
     try {
-      // Node kills a command that prints more than maxBuffer, 1 MiB by default, which would fail a green check.
-      execFileSync("sh", ["-c", item.cmd], { cwd: worktreePath, stdio: "pipe", encoding: "utf8", maxBuffer: Infinity });
+      await runCommand("sh", ["-c", item.cmd], { cwd: worktreePath });
       ran.push(item.key);
     } catch (error) {
       const stderr = String(error.stderr || error.stdout || error.message || "").trim().slice(-600);
@@ -309,7 +329,12 @@ export function runRepoVerificationCommands({ worktreePath, config = null, comma
   return { ok: true, ran };
 }
 
-export function rebaseAndPushWorktree({ worktreePath, branch, baseRef, config = null, commands = null }) {
+/**
+ * Rebases a ticket branch and pushes it. With `ciVerifies` the PR's CI judges
+ * the new head, so neither the local commands nor the repo's pre-push hook
+ * test the same commit a second time here.
+ */
+export async function rebaseAndPushWorktree({ worktreePath, branch, baseRef, config = null, commands = null, ciVerifies = false }) {
   const remoteBranch = baseRef.startsWith("origin/") ? baseRef.slice("origin/".length) : baseRef;
   execFileSync("git", ["-C", worktreePath, "fetch", "origin", remoteBranch], { stdio: "pipe" });
   try {
@@ -327,14 +352,14 @@ export function rebaseAndPushWorktree({ worktreePath, branch, baseRef, config = 
     };
   }
 
-  const changedFiles = getChangedFiles({ worktreePath, baseRef });
-  const verify = runRepoVerificationCommands({ worktreePath, config, commands, changedFiles });
-  if (!verify.ok) return verify;
+  if (!ciVerifies) {
+    const changedFiles = getChangedFiles({ worktreePath, baseRef });
+    const verify = await runRepoVerificationCommands({ worktreePath, config, commands, changedFiles });
+    if (!verify.ok) return verify;
+  }
 
-  execFileSync("git", ["-C", worktreePath, "push", "--force-with-lease", "origin", branch], {
-    stdio: "pipe",
-    maxBuffer: Infinity, // The repo's pre-push hook prints here too.
-  });
+  const skipHook = ciVerifies ? ["--no-verify"] : [];
+  await runCommand("git", ["-C", worktreePath, "push", "--force-with-lease", ...skipHook, "origin", branch]);
   const headSha = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -510,6 +535,28 @@ function noChecksFor({ store, ticket, pr, now }) {
   return 0;
 }
 
+/**
+ * With a base branch that requires up-to-date PRs, each merge puts every other
+ * PR behind. A PR that is up to date and only waits for its checks therefore
+ * has the turn: the others rebase after it, once, instead of after every merge.
+ */
+function updateMergeTurn({ store, ticket, pr, decision, now }) {
+  const headSha = pr?.headRefOid;
+  const { status, mergeTurn } = store.readTicket(ticket.id);
+  if (decision.action === "merge" || decision.takesTurn) {
+    if (mergeTurn?.headSha === headSha) return;
+    store.transitionTicket(ticket.id, status, { mergeTurn: { headSha, since: new Date(now).toISOString() } });
+  } else if (mergeTurn && (decision.action !== "wait" || mergeTurn.headSha !== headSha)) {
+    store.transitionTicket(ticket.id, status, { mergeTurn: null });
+  }
+}
+
+function ticketWithMergeTurn({ store, exceptId, now }) {
+  return store
+    .listTickets()
+    .find((t) => t.id !== exceptId && t.status === "pr_open" && t.mergeTurn && now - Date.parse(t.mergeTurn.since) < MERGE_TURN_MS);
+}
+
 export async function processPrSerial({
   store,
   ticket,
@@ -539,6 +586,8 @@ export async function processPrSerial({
       return { pr, decision: evaluateMergeGate({ pr, mergeLevel, noChecksForMs }) };
     };
     const { pr, decision } = readGate();
+    const now = (deps.now || Date.now)();
+    updateMergeTurn({ store, ticket, pr, decision, now });
 
     if (decision.action === "already_merged") {
       const updated = store.transitionTicket(ticket.id, "merged", {
@@ -573,6 +622,10 @@ export async function processPrSerial({
     }
 
     if (decision.action === "rebase") {
+      // A conflict goes to its worker right away; a branch that is only behind waits for its turn.
+      const ahead = decision.conflicting ? null : ticketWithMergeTurn({ store, exceptId: ticket.id, now });
+      if (ahead) return { status: "waiting", reason: `Behind base; rebases after ${ahead.id}, which is up to date` };
+
       // A ticket can name a worktree that is gone or never existed; git knows where its branch is checked out.
       const findWorktree = deps.findWorktreeForBranch || findWorktreeForBranch;
       const worktreePath = existsSync(ticket.worktreePath)
@@ -581,7 +634,14 @@ export async function processPrSerial({
       store.transitionTicket(ticket.id, "merging", { headSha: pr.headRefOid || ticket.headSha, worktreePath });
       let rebased;
       try {
-        rebased = rebase({ worktreePath, branch: ticket.branch, baseRef, config, commands: config.commands });
+        rebased = await rebase({
+          worktreePath,
+          branch: ticket.branch,
+          baseRef,
+          config,
+          commands: config.commands,
+          ciVerifies: (pr.statusCheckRollup || []).length > 0 || (pr.requiredChecks || []).length > 0,
+        });
       } catch (error) {
         rebased = {
           ok: false,
@@ -604,6 +664,7 @@ export async function processPrSerial({
       // Return to pr_open so CI and review gate run on the freshly rebased head SHA before merging.
       const updated = store.transitionTicket(ticket.id, "pr_open", {
         headSha: rebased.headSha,
+        mergeTurn: { headSha: rebased.headSha, since: new Date(now).toISOString() },
         reviewedHeadSha: null,
         lastError: null,
         lastFailedCheck: null,
