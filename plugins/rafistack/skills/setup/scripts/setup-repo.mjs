@@ -967,6 +967,22 @@ export function validateToolkitConfig(config) {
     if (config.queue.prReference !== undefined && typeof config.queue.prReference !== "string") {
       errors.push("queue.prReference must be a string");
     }
+    if (config.queue.mergeTrain !== undefined) {
+      const { mergeTrain } = config.queue;
+      if (!isPlainObject(mergeTrain)) {
+        errors.push("queue.mergeTrain must be an object");
+      } else {
+        if (typeof mergeTrain.branch !== "string" || mergeTrain.branch === "") {
+          errors.push("queue.mergeTrain.branch must be a branch name; the queue appends a suffix per train");
+        }
+        if (mergeTrain.maxPrs !== undefined && !(Number.isInteger(mergeTrain.maxPrs) && mergeTrain.maxPrs >= 2)) {
+          errors.push("queue.mergeTrain.maxPrs must be an integer >= 2");
+        }
+        if (mergeTrain.reference !== undefined && typeof mergeTrain.reference !== "string") {
+          errors.push("queue.mergeTrain.reference must be a string");
+        }
+      }
+    }
     if (config.queue.review !== undefined) {
       if (!isPlainObject(config.queue.review)) {
         errors.push("queue.review must be an object");

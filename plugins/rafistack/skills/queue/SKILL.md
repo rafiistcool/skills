@@ -72,6 +72,18 @@ When the base branch requires up-to-date PRs, every merge puts the other PRs beh
 
 When GitHub refuses a merge, the gate reads the PR again. If checks are pending or missing by then, or the branch is behind, the ticket goes back to `pr_open` and costs no attempt. Only a refusal of a PR that still passes the gate counts as a failure.
 
+## Merge train
+
+With `queue.mergeTrain` in the configuration, for example `{ "branch": "chore/eng-9-merge-train", "reference": "Part of ENG-9", "maxPrs": 4 }`, the queue merges several PRs with one CI run:
+
+1. As soon as two approved PRs with green CI are behind their base, it merges their heads, oldest first, into a new branch on top of the base and opens a PR for it. A PR that conflicts with the others stays out. Its own CI and review have to be green before; the train replaces neither.
+2. While a train is on its way, no other PR merges or rebases. `brief` shows the train with its PR.
+3. When its CI is green, the train merges with a merge commit, and all its tickets are merged.
+4. When its CI fails, the queue re-runs the failed jobs once. If it fails again, the train is closed and its PRs try again in halves. A PR that is alone goes the normal way: rebase, CI, and back to its worker if that fails.
+5. The queue also closes a train when the base moved, when one of its PRs changed, or when its checks take longer than 60 minutes. The PRs lose nothing by that.
+
+A single ready PR takes the normal way too. Do not merge into the base branch by hand while a train is on its way.
+
 ## Review gate
 
 A PR is reviewed as soon as its own CI is green, also while it is behind its base. Reviews hold no merge lock, so they run beside each other and beside merges. The approval belongs to that head. It moves to the new head only when the queue itself rebased the reviewed head and the PR's own diff, with its surrounding lines, stayed the same. Any other new head is reviewed again.

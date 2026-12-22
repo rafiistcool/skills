@@ -11,6 +11,7 @@ import { evaluateMergeGate, fetchPrStatus, MERGE_TURN_MS, processPr, processPrSe
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
+import { buildTrainBranch } from "./train.mjs";
 import { createLinearTracker, createLocalTracker, normalizeLinearIssues } from "./tracker.mjs";
 import {
   buildRereviewPrompt,
@@ -2287,11 +2288,19 @@ function strictBaseFixture(prefix, prs) {
       const pr = prs.find((p) => p.number === prRef);
       return {
         number: pr.number,
-        state: pr.merged ? "MERGED" : "OPEN",
+        url: `https://github.com/acme/repo/pull/${pr.number}`,
+        state: pr.merged ? "MERGED" : pr.closed ? "CLOSED" : "OPEN",
         mergeable: pr.merge === "DIRTY" ? "CONFLICTING" : pr.merge === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE",
         mergeStateStatus: pr.merge,
         headRefOid: pr.head,
-        statusCheckRollup: [{ name: "ci-ok", status: pr.ci === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: pr.ci === "pending" ? "" : "SUCCESS" }],
+        statusCheckRollup: [
+          {
+            name: "ci-ok",
+            status: pr.ci === "pending" ? "IN_PROGRESS" : "COMPLETED",
+            conclusion: { pending: "", green: "SUCCESS", red: "FAILURE" }[pr.ci],
+            detailsUrl: `https://github.com/acme/repo/actions/runs/${pr.number}/job/1`,
+          },
+        ],
       };
     },
     rebaseAndPushWorktree: ({ branch, ciVerifies, reviewedHeadSha }) => {
@@ -2373,10 +2382,10 @@ test("a conflicting PR does not wait for its turn, and a CI run that never ends 
 });
 
 /** The strict base with a review gate, driven by the start loop's cycles. */
-function reviewedBaseFixture(prefix, prs) {
+function reviewedBaseFixture(prefix, prs, queue = {}) {
   const f = strictBaseFixture(prefix, prs);
   const config = makeConfig({
-    queue: { harness: "t3", defaultMergeLevel: "B", review: { mode: "cross-provider", reviewers: [{ harness: "claude", model: "opus" }] } },
+    queue: { harness: "t3", defaultMergeLevel: "B", review: { mode: "cross-provider", reviewers: [{ harness: "claude", model: "opus" }] }, ...queue },
   });
   const reviews = [];
   Object.assign(f.deps, {
@@ -2394,7 +2403,12 @@ function reviewedBaseFixture(prefix, prs) {
       return { pid: 1, done, readLog: () => "REVIEW_VERDICT=APPROVE" };
     },
   });
-  const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+  const tracker = {
+    fetchIssues: async () => prs.map((pr) => ({ id: pr.id, title: pr.id, labels: [], blockedBy: [] })),
+    markMerged: async (issue) => f.state.closedIssues.push(issue.id),
+    markNeedsHuman: async () => {},
+  };
+  f.state.closedIssues = [];
   const jobs = createJobs();
   /** One cycle, after which every job but the open reviews has finished. */
   const cycle = async () => {
@@ -2505,6 +2519,226 @@ test("a rebase says whether the reviewed diff is still the same", async () => {
     assert.equal((await rebase(git("rev-parse", "HEAD"))).sameDiff, false, "the code around the change is new");
     mergeOnMain(["newer first line", ...lines.with(18, "changed next to the PR's line")]);
     assert.equal((await rebase(git("rev-parse", "HEAD~1"))).sameDiff, false, "the branch holds a commit nobody reviewed");
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Approved PRs behind a strict base, with merge trains. `f.trains` lists the
+ * trains, whose PRs are part of the fake GitHub: a test sets their `ci`.
+ */
+function trainFixture(prefix, ids) {
+  const prs = ids.map((id) => ({ id, merge: "BEHIND", ci: "green" }));
+  const f = reviewedBaseFixture(prefix, prs, { mergeTrain: { branch: "chore/eng-9-merge-train", reference: "Part of ENG-9" } });
+  for (const pr of prs) f.store.transitionTicket(pr.id, "pr_open", { reviewedHeadSha: pr.head });
+  const trains = [];
+  const fixes = [];
+  const runs = new Map();
+  let joining;
+  Object.assign(f.deps, {
+    pause: async () => {},
+    buildTrainBranch: async ({ branch, prs: picks }) => {
+      joining = { branch, members: picks.map((p) => prs.find((pr) => pr.number === p.number)) };
+      return { numbers: picks.map((p) => p.number) };
+    },
+    openTrainPr: ({ body }) => {
+      const number = 100 + trains.length;
+      const train = { ...joining, id: `T${number}`, number, body, head: `T${number}-0`, merge: "BLOCKED", ci: "pending" };
+      trains.push(train);
+      prs.push(train);
+      return { number, url: `https://github.com/acme/repo/pull/${number}` };
+    },
+    mergeTrainPr: ({ number, headSha }) => {
+      const train = trains.find((t) => t.number === number);
+      assert.equal(headSha, train.head);
+      for (const pr of prs) {
+        if (pr === train || train.members.includes(pr)) pr.merged = true;
+        else pr.merge = "BEHIND";
+      }
+    },
+    closeTrainPr: ({ number, comment }) => Object.assign(prs.find((p) => p.number === number), { closed: true, comment }),
+    deleteRemoteBranch: () => {},
+    fetchCiRun: ({ runId }) => runs.get(runId) || { status: "completed", attempt: 1 },
+    rerunFailedJobs: ({ runId }) => {
+      runs.set(runId, { status: "completed", attempt: 2 });
+      prs.find((p) => String(p.number) === runId).ci = "pending";
+    },
+    spawnWorkerProcess: (args) => {
+      fixes.push(args.threadId);
+      return { pid: process.pid, done: new Promise(() => {}), readLog: () => "" };
+    },
+  });
+  const status = (id) => f.store.readTicket(id).status;
+  const members = () => trains.map((t) => t.members.map((m) => m.id).join(""));
+  return { ...f, prs, trains, members, fixes, status };
+}
+
+test("approved PRs merge together after one CI run, and nothing else merges or rebases meanwhile", async () => {
+  const f = trainFixture("rafistack-q-train-", ["A", "B", "C", "D", "E"]);
+  try {
+    await f.cycle();
+    assert.deepEqual(f.members(), ["ABCD"], "at most four, oldest first");
+    assert.match(f.trains[0].body, /^Part of ENG-9\n/);
+    assert.match(f.trains[0].branch, /^chore\/eng-9-merge-train-[a-z0-9]+$/);
+    assert.match(formatMorningBrief(buildStatusReport({ store: f.store, config: makeConfig() })), /Merge train: #1, #2, #3, #4 in https/);
+
+    f.prs[4].merge = "CLEAN";
+    await f.cycle();
+    assert.deepEqual([f.state.merged, f.state.rebased], [[], []], "E waits, though it could merge");
+
+    f.prs[4].merge = "BEHIND";
+    Object.assign(f.trains[0], { merge: "CLEAN", ci: "green" });
+    await f.cycle();
+    assert.deepEqual(["A", "B", "C", "D"].map(f.status), ["merged", "merged", "merged", "merged"]);
+    assert.deepEqual(f.state.closedIssues, ["A", "B", "C", "D"]);
+
+    await f.cycle();
+    assert.deepEqual(f.state.rebased, ["E"], "a PR without company goes on its own");
+    assert.equal(f.trains.length, 1);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a red train is re-run once, then split until the failing PR stands alone and the others are merged", async () => {
+  const f = trainFixture("rafistack-q-train-red-", ["A", "B", "C", "D"]);
+  const judge = async (ci) => {
+    const train = f.trains.at(-1);
+    Object.assign(train, { ci, merge: ci === "green" ? "CLEAN" : "BLOCKED" });
+    await f.cycle();
+  };
+  try {
+    await f.cycle();
+    await judge("red");
+    assert.equal(f.trains[0].ci, "pending", "the failed jobs run once more");
+    await judge("red");
+    assert.equal(f.trains[0].closed, true);
+    assert.deepEqual(f.state.closedIssues, []);
+
+    // B is the one that breaks.
+    await f.cycle();
+    assert.deepEqual(f.members(), ["ABCD", "AB"]);
+    await judge("red");
+    await judge("red");
+    await f.cycle();
+    assert.deepEqual(f.state.rebased, ["A"], "A and B are alone now, A first");
+    Object.assign(f.prs[0], { merge: "CLEAN", ci: "green" });
+    await f.cycle();
+    assert.equal(f.status("A"), "merged");
+
+    await f.cycle();
+    assert.deepEqual(f.state.rebased, ["A", "B"]);
+    f.prs[1].ci = "red";
+    await f.cycle();
+    await f.cycle();
+    assert.deepEqual(f.fixes, ["mcp:B"], "B's worker gets the failure");
+    assert.deepEqual(f.members(), ["ABCD", "AB", "CD"], "C and D go on together");
+    await judge("green");
+    assert.deepEqual(["C", "D"].map(f.status), ["merged", "merged"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a green train whose PR changed after it joined is closed instead of merged", async () => {
+  const f = trainFixture("rafistack-q-train-moved-", ["A", "B"]);
+  try {
+    await f.cycle();
+    f.prs[1].head = "B-pushed";
+    Object.assign(f.trains[0], { merge: "CLEAN", ci: "green" });
+    await f.cycle();
+    assert.equal(f.trains[0].closed, true);
+    assert.equal(f.trains[0].merged, undefined);
+    assert.deepEqual(["A", "B"].map(f.status), ["pr_open", "pr_open"]);
+  } finally {
+    for (const r of f.reviews) r.approve();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a train that fell behind or never finishes its checks makes room for a new one with the same PRs", async () => {
+  const f = trainFixture("rafistack-q-train-behind-", ["A", "B", "C"]);
+  try {
+    await f.cycle();
+    f.trains[0].merge = "BEHIND";
+    await f.cycle();
+    await f.cycle();
+    f.state.now += 59 * 60 * 1000;
+    await f.cycle();
+    assert.equal(f.trains[1].closed, undefined);
+    f.state.now += 60 * 1000;
+    await f.cycle();
+    await f.cycle();
+    assert.deepEqual(f.members(), ["ABC", "ABC", "ABC"]);
+    assert.deepEqual(f.trains.map((t) => Boolean(t.closed)), [true, true, false]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a loop that died right after a train merged finishes its tickets on the next start", async () => {
+  const f = trainFixture("rafistack-q-train-crash-", ["A", "B"]);
+  try {
+    await f.cycle();
+    for (const pr of f.prs) pr.merged = true;
+    f.store.transitionTicket("A", "merged");
+    await f.cycle();
+    assert.deepEqual(["A", "B"].map(f.status), ["merged", "merged"]);
+    assert.equal(f.store.readTrain(), null);
+    assert.equal(f.trains[0].closed, undefined, "a merged train is not closed as failed");
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("when a train cannot be started, its oldest PR merges alone", async (t) => {
+  const f = trainFixture("rafistack-q-train-fallback-", ["A", "B"]);
+  const log = t.mock.method(console, "error", () => {});
+  const deleted = [];
+  f.deps.deleteRemoteBranch = ({ branch }) => deleted.push(branch);
+  f.deps.openTrainPr = () => {
+    throw new Error("GitHub is down");
+  };
+  try {
+    await f.cycle();
+    assert.deepEqual(f.state.rebased, ["A"]);
+    assert.equal(deleted.length, 1, "the pushed branch goes again");
+    assert.match(log.mock.calls[0].arguments[0], /could not start a merge train: GitHub is down/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a train branch holds the heads of its PRs and leaves out one that conflicts", async () => {
+  const f = behindBranchFixture("rafistack-q-train-git-");
+  const git = (...args) => execFileSync("git", ["-C", f.clone, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  const makePr = (number, branch, file, text) => {
+    git("switch", "-q", "-c", branch, "origin/main~1");
+    writeFileSync(join(f.clone, file), text);
+    git("add", "-A");
+    git("commit", "-q", "-m", branch);
+    git("push", "-q", "--no-verify", "origin", branch);
+    return { number, title: branch, branch, headSha: git("rev-parse", "HEAD") };
+  };
+  try {
+    f.setHook("exit 1");
+    const one = makePr(1, "feature/one", "shared.txt", "one");
+    const two = makePr(2, "feature/two", "shared.txt", "two");
+    const three = makePr(3, "feature/three", "three.txt", "three");
+    const build = (branch, prs) =>
+      buildTrainBranch({ repoRoot: f.clone, worktreePath: join(f.dir, "train"), branch, baseRef: "origin/main", prs });
+
+    assert.deepEqual(await build("train-1", [one, two, three]), { numbers: [1, 3] });
+    const files = git("ls-tree", "--name-only", "origin/train-1").split("\n");
+    assert.deepEqual(files, ["base", "newer", "shared.txt", "three.txt"]);
+    for (const base of ["origin/main", one.headSha, three.headSha]) git("merge-base", "--is-ancestor", base, "origin/train-1");
+    assert.equal(git("log", "-1", "--format=%s", "origin/train-1"), "Merge pull request #3: feature/three");
+
+    assert.deepEqual(await build("train-2", [one, two]), { numbers: [1] });
+    assert.equal(git("ls-remote", "origin", "train-2"), "", "one PR is no train");
+    await assert.rejects(build("train-3", [one, { ...three, headSha: "0".repeat(39) + "1" }]), "a head that is missing is no conflict");
+    assert.equal(git("worktree", "list").split("\n").length, 1);
   } finally {
     rmSync(f.dir, { recursive: true, force: true });
   }

@@ -138,6 +138,7 @@ export class QueueStore {
     this.worktreesDir = join(this.stateDir, "worktrees");
     this.metaPath = join(this.stateDir, "queue.json");
     this.mergeLockPath = join(this.stateDir, "merge.lock");
+    this.trainPath = join(this.stateDir, "train.json");
   }
 
   ensureDirs() {
@@ -324,6 +325,16 @@ export class QueueStore {
       return true;
     }
     return Boolean(lock?.pid && isProcessAlive(lock.pid));
+  }
+
+  /** The merge train on its way, or null. */
+  readTrain() {
+    return readJsonOrNull(this.trainPath);
+  }
+
+  writeTrain(train) {
+    if (train) writeJsonAtomic(this.trainPath, train);
+    else rmSync(this.trainPath, { force: true });
   }
 
   acquireMergeLock() {

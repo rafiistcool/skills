@@ -1,6 +1,7 @@
 import { fetchPrStatus, handleFailure, maxFixRounds, processPr, processPrSerial, reviewReadyPr } from "./merger.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { IN_FLIGHT_STATUSES, ticketBranchName } from "./state.mjs";
+import { runMergeTrain, trainConfig } from "./train.mjs";
 import {
   buildReviewFixPrompt,
   buildWorkerPrompt,
@@ -81,6 +82,7 @@ export function buildStatusReport({ store, config: configured }) {
     maxFixRounds: maxFixRounds(config),
     tracker: config.tracker.provider,
     activeSpecs: [...activeSpecs],
+    train: store.readTrain(),
     counts: {
       running: grouped.running.length,
       waiting: grouped.waiting.length,
@@ -113,6 +115,10 @@ export function formatMorningBrief(report) {
     `Active specs: ${report.activeSpecs.length ? report.activeSpecs.join(", ") : "none"}`,
     `Counts: merged=${report.counts.merged}, ready_for_human=${report.counts.readyForHuman}, pr_open=${report.counts.prOpen}, merging=${report.counts.merging}, fixing=${report.counts.fixing}, running=${report.counts.running}, waiting=${report.counts.waiting}, retrying=${report.counts.retrying}, needs_human=${report.counts.needsHuman}`,
   ];
+
+  if (report.train) {
+    lines.push(`Merge train: ${report.train.members.map((m) => `#${m.number}`).join(", ")} in ${report.train.url}`);
+  }
 
   if (report.tickets.merged.length) {
     lines.push("", "Merged PRs:");
@@ -547,7 +553,7 @@ async function reconcileWaitingThreads({ store, issueById, config, tracker, deps
  * reviewer, and two merges never overlap.
  */
 export function createJobs() {
-  return { running: new Map(), mergeChain: Promise.resolve(), errors: [] };
+  return { running: new Map(), mergeChain: Promise.resolve(), train: null, errors: [] };
 }
 
 /** Waits for every dispatched job; the loop calls it before it exits. */
@@ -587,6 +593,9 @@ function recordJobError(store, id, error) {
     lastFailedCheck: "queue-job",
   });
 }
+
+/** The merge train's key among the running jobs, which are otherwise keyed by ticket id. */
+const TRAIN_JOB = "merge-train";
 
 /** Runs a merge gate after the ones before it. */
 function chainMerge(jobs, run) {
@@ -638,8 +647,11 @@ export async function tickOnce({
       .listTickets()
       .filter((t) => t.status === "pr_open")
       .sort(byAge);
-    for (const ticket of openPrTickets) {
-      const res = await processPr({ store, ticket, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, deps });
+    const train = await runMergeTrain({ store, config, baseRef, tracker, issueById, deps });
+    for (const { id } of openPrTickets) {
+      const ticket = store.readTicket(id);
+      if (ticket.status !== "pr_open") continue;
+      const res = await processPr({ store, ticket, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, train, deps });
       mergeResults.push({ id: ticket.id, ...res });
     }
   }
@@ -744,6 +756,22 @@ async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs })
   const baseRef = (deps.resolveBaseRef || resolveBaseRef)(store.repoRoot, defaultBranch);
   const idle = (t) => !jobs.running.has(t.id);
 
+  // First in the chain, so that the gates of this cycle know which train is on its way.
+  const openTrain = store.readTrain();
+  const hasOpenPrs = store.listTickets().some((t) => t.status === "pr_open");
+  if (openTrain || (trainConfig(config) && hasOpenPrs)) {
+    jobs.train ??= { active: Boolean(openTrain), solo: null };
+    if (idle({ id: TRAIN_JOB })) {
+      dispatch(jobs, store, TRAIN_JOB, () =>
+        chainMerge(jobs, async () => {
+          // What the gates go by when this step throws.
+          jobs.train = { active: Boolean(store.readTrain()), solo: null };
+          jobs.train = await runMergeTrain({ store, config, baseRef, tracker, issueById, deps });
+        }),
+      );
+    }
+  }
+
   const mergeDispatched = [];
   for (const ticket of store.listTickets().filter((t) => t.status === "pr_open" && idle(t)).sort(byAge)) {
     mergeDispatched.push(ticket.id);
@@ -752,7 +780,7 @@ async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs })
       if (!(await reviewReadyPr({ ...gate, ticket }))) return;
       await chainMerge(jobs, async () => {
         const current = store.readTicket(ticket.id);
-        if (current?.status === "pr_open") await processPrSerial({ ...gate, ticket: current });
+        if (current?.status === "pr_open") await processPrSerial({ ...gate, ticket: current, train: jobs.train });
       });
     });
   }
