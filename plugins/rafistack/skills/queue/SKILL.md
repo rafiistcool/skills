@@ -66,13 +66,15 @@ Right after a push, GitHub has not attached the checks to the new head yet. The 
 
 When the base branch requires up-to-date PRs, every merge puts the other PRs behind. The gate then rebases one PR at a time:
 
-- A PR that is up to date and waits for its checks or its merge has the turn. PRs that are only behind wait for it, for at most 45 minutes. A PR that conflicts does not wait, so its worker can resolve the conflict early.
+- Only a reviewed PR is rebased. One that is up to date and waits for its checks or its merge has the turn. PRs that are only behind wait for it, for at most 45 minutes. A PR that conflicts does not wait, so its worker can resolve the conflict early.
 - After a rebase the PR's own CI judges the new head. The queue runs no local checks and pushes with `--no-verify`, because the pre-push hook would test the same commit again.
 - In a repository without CI (no check on the PR and none required) the queue runs the configured commands of the changed packages before it pushes. The loop goes on with other tickets meanwhile.
 
 When GitHub refuses a merge, the gate reads the PR again. If checks are pending or missing by then, or the branch is behind, the ticket goes back to `pr_open` and costs no attempt. Only a refusal of a PR that still passes the gate counts as a failure.
 
 ## Review gate
+
+A PR is reviewed as soon as its own CI is green, also while it is behind its base. Reviews hold no merge lock, so they run beside each other and beside merges. The approval belongs to that head. It moves to the new head only when the queue itself rebased the reviewed head and the PR's own diff, with its surrounding lines, stayed the same. Any other new head is reviewed again.
 
 All reviewers in `queue.review.reviewers` start at the same time on the PR's head, and their verdicts are judged together: a question from any reviewer escalates, a failed reviewer fails the gate, and otherwise every finding goes into one fix round.
 

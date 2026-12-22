@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
 import { main } from "./cli.mjs";
-import { evaluateMergeGate, fetchPrStatus, MERGE_TURN_MS, processPrSerial, rebaseAndPushWorktree, runQueueReviewGate, runRepoVerificationCommands, selectVerificationCommands } from "./merger.mjs";
+import { evaluateMergeGate, fetchPrStatus, MERGE_TURN_MS, processPr, processPrSerial, rebaseAndPushWorktree, runQueueReviewGate, runRepoVerificationCommands, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
@@ -795,7 +795,7 @@ test("a t3 reviewer that asks a question escalates the PR without spending a wor
     });
     const removed = [];
     const escalated = [];
-    const result = await processPrSerial({
+    const result = await processPr({
       store,
       ticket,
       issue: { id: "ENG-9", title: "Reviewed" },
@@ -957,7 +957,7 @@ test("the review fix loop escalates after maxFixRounds and when the worker decli
     store.createTicket({ id: "ENG-4", specId: null, title: "Limit", maxRetries: 2 });
     store.transitionTicket("ENG-4", "running", { attempt: 1, threadId: "mcp:worker" });
     const ticket = store.transitionTicket("ENG-4", "pr_open", { prUrl: pr.url, prNumber: 4, fixRound: 1 });
-    const result = await processPrSerial({
+    const result = await processPr({
       store,
       ticket,
       issue: { id: "ENG-4", title: "Limit" },
@@ -2294,13 +2294,14 @@ function strictBaseFixture(prefix, prs) {
         statusCheckRollup: [{ name: "ci-ok", status: pr.ci === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: pr.ci === "pending" ? "" : "SUCCESS" }],
       };
     },
-    rebaseAndPushWorktree: ({ branch, ciVerifies }) => {
+    rebaseAndPushWorktree: ({ branch, ciVerifies, reviewedHeadSha }) => {
       const pr = prs.find((p) => branch === `feature/${p.id}`);
+      const sameDiff = reviewedHeadSha === pr.head && !pr.diffChanges;
       state.rebased.push(pr.id);
       assert.equal(ciVerifies, true);
       pr.head = `${pr.id}-${state.rebased.length}`;
       Object.assign(pr, { merge: "BLOCKED", ci: "pending" });
-      return { ok: true, headSha: pr.head };
+      return { ok: true, headSha: pr.head, sameDiff };
     },
     mergePrByHead: ({ prNumber }) => {
       for (const pr of prs) {
@@ -2312,7 +2313,7 @@ function strictBaseFixture(prefix, prs) {
   };
   const config = makeConfig({ queue: { harness: "t3", defaultMergeLevel: "C" } });
   const gate = (id) => processPrSerial({ store, ticket: store.readTicket(id), issue: null, config, baseRef: "origin/main", deps });
-  return { dir, state, gate };
+  return { dir, store, state, deps, gate };
 }
 
 test("only one PR at a time is rebased onto a new base; the next one follows once it merged", async () => {
@@ -2366,6 +2367,144 @@ test("a conflicting PR does not wait for its turn, and a CI run that never ends 
     f.state.now += MERGE_TURN_MS;
     assert.equal((await f.gate("B")).status, "rebased");
     assert.equal((await f.gate("C")).status, "rebased");
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+/** The strict base with a review gate, driven by the start loop's cycles. */
+function reviewedBaseFixture(prefix, prs) {
+  const f = strictBaseFixture(prefix, prs);
+  const config = makeConfig({
+    queue: { harness: "t3", defaultMergeLevel: "B", review: { mode: "cross-provider", reviewers: [{ harness: "claude", model: "opus" }] } },
+  });
+  const reviews = [];
+  Object.assign(f.deps, {
+    detectDefaultBranch: () => "main",
+    resolveBaseRef: () => "origin/main",
+    readT3Thread: () => ({ status: "running" }),
+    removeWorktreeAndBranch: () => {},
+    spawnReviewerProcess: ({ prompt }) => {
+      const id = /ticket (\w+):/.exec(prompt)[1];
+      let approve;
+      const done = new Promise((resolve) => {
+        approve = () => resolve({ exitCode: 0, signal: null, spawnError: null, thread: null });
+      });
+      reviews.push({ id, approve });
+      return { pid: 1, done, readLog: () => "REVIEW_VERDICT=APPROVE" };
+    },
+  });
+  const tracker = { fetchIssues: async () => [], markMerged: async () => {}, markNeedsHuman: async () => {} };
+  const jobs = createJobs();
+  /** One cycle, after which every job but the open reviews has finished. */
+  const cycle = async () => {
+    await tickOnce({ store: f.store, tracker, config, deps: f.deps, jobs });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(jobs.errors, []);
+  };
+  return { ...f, reviews, cycle, jobs };
+}
+
+test("PRs behind their base are reviewed side by side once their own CI is green, and another PR merges meanwhile", async () => {
+  const prs = [
+    { id: "A", merge: "BEHIND", ci: "green" },
+    { id: "B", merge: "BEHIND", ci: "green" },
+    { id: "C", merge: "BEHIND", ci: "pending" },
+    { id: "D", merge: "CLEAN", ci: "green" },
+  ];
+  const f = reviewedBaseFixture("rafistack-q-early-review-", prs);
+  try {
+    f.store.transitionTicket("D", "pr_open", { reviewedHeadSha: "D-0" });
+    await f.cycle();
+    assert.deepEqual(f.reviews.map((r) => r.id), ["A", "B"], "C waits for its CI, D is reviewed already");
+    assert.deepEqual(f.state.merged, ["D"], "the open reviews hold up no merge");
+    assert.deepEqual(f.state.rebased, [], "no PR is rebased before its review");
+  } finally {
+    for (const r of f.reviews) r.approve();
+    await settleJobs(f.jobs);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("an approval survives a rebase that keeps the diff, and a changed diff is reviewed again", async () => {
+  const a = { id: "A", merge: "BEHIND", ci: "green" };
+  const b = { id: "B", merge: "BEHIND", ci: "green", diffChanges: true };
+  const f = reviewedBaseFixture("rafistack-q-keep-review-", [a, b]);
+  try {
+    await f.cycle();
+    for (const r of f.reviews) r.approve();
+    await f.cycle();
+    await f.cycle();
+    assert.deepEqual(f.state.rebased, ["A"]);
+    Object.assign(a, { merge: "CLEAN", ci: "green" });
+    await f.cycle();
+    assert.deepEqual(f.state.merged, ["A"]);
+    assert.equal(f.reviews.length, 2, "A merged on its first review");
+
+    await f.cycle();
+    assert.deepEqual(f.state.rebased, ["A", "B"]);
+    Object.assign(b, { merge: "CLEAN", ci: "green" });
+    await f.cycle();
+    assert.deepEqual(f.reviews.map((r) => r.id), ["A", "B", "B"]);
+    assert.deepEqual(f.state.merged, ["A"], "B waits for its second review");
+    f.reviews[2].approve();
+    await f.cycle();
+    await f.cycle();
+    assert.deepEqual(f.state.merged, ["A", "B"]);
+  } finally {
+    for (const r of f.reviews) r.approve();
+    await settleJobs(f.jobs);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a push after the review takes the approval away", async () => {
+  const a = { id: "A", merge: "BLOCKED", ci: "pending" };
+  const f = reviewedBaseFixture("rafistack-q-stale-review-", [a]);
+  try {
+    f.store.transitionTicket("A", "pr_open", { reviewedHeadSha: "A-0" });
+    Object.assign(a, { head: "A-pushed", merge: "CLEAN", ci: "green" });
+    await f.cycle();
+    await f.cycle();
+    assert.deepEqual(f.state.merged, []);
+    assert.deepEqual(f.reviews.map((r) => r.id), ["A"]);
+  } finally {
+    for (const r of f.reviews) r.approve();
+    await settleJobs(f.jobs);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a rebase says whether the reviewed diff is still the same", async () => {
+  const f = behindBranchFixture("rafistack-q-same-diff-");
+  const git = (...args) => execFileSync("git", ["-C", f.clone, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  const rebase = (reviewedHeadSha) =>
+    rebaseAndPushWorktree({ worktreePath: f.clone, branch: "feature/a", baseRef: "origin/main", ciVerifies: true, reviewedHeadSha });
+  /** Commits `lines` to shared.txt on main, as another merged PR would. */
+  const mergeOnMain = (lines) => {
+    git("switch", "-q", "main");
+    writeFileSync(join(f.clone, "shared.txt"), lines.join("\n"));
+    git("add", "-A");
+    git("commit", "-q", "-m", "main");
+    git("push", "-q", "origin", "main");
+    git("switch", "-q", "feature/a");
+  };
+  try {
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i}`);
+    mergeOnMain(lines);
+    assert.equal((await rebase(null)).sameDiff, false, "nobody reviewed it yet");
+    writeFileSync(join(f.clone, "shared.txt"), lines.with(20, "changed by the PR").join("\n"));
+    writeFileSync(join(f.clone, "image.bin"), Buffer.from([0, 1, 2, 255]));
+    git("add", "-A");
+    git("commit", "-q", "-m", "change");
+    git("push", "-q", "--no-verify", "origin", "feature/a");
+
+    mergeOnMain(["new first line", ...lines]);
+    assert.equal((await rebase(git("rev-parse", "HEAD"))).sameDiff, true, "only the line numbers moved");
+    mergeOnMain(["new first line", ...lines.with(18, "changed next to the PR's line")]);
+    assert.equal((await rebase(git("rev-parse", "HEAD"))).sameDiff, false, "the code around the change is new");
+    mergeOnMain(["newer first line", ...lines.with(18, "changed next to the PR's line")]);
+    assert.equal((await rebase(git("rev-parse", "HEAD~1"))).sameDiff, false, "the branch holds a commit nobody reviewed");
   } finally {
     rmSync(f.dir, { recursive: true, force: true });
   }

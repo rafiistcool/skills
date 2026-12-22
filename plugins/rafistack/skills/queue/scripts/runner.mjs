@@ -1,4 +1,4 @@
-import { fetchPrStatus, handleFailure, maxFixRounds, processPrSerial } from "./merger.mjs";
+import { fetchPrStatus, handleFailure, maxFixRounds, processPr, processPrSerial, reviewReadyPr } from "./merger.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { IN_FLIGHT_STATUSES, ticketBranchName } from "./state.mjs";
 import {
@@ -542,7 +542,7 @@ async function reconcileWaitingThreads({ store, issueById, config, tracker, deps
 
 /**
  * Work a `queue start` loop has dispatched but not yet seen finish: workers,
- * review fix rounds and merge gates, keyed by ticket id. Merge gates run one
+ * reviews, review fix rounds and merge gates, keyed by ticket id. Merge gates run one
  * after another on `mergeChain`, so a cycle never waits for a slow worker or
  * reviewer, and two merges never overlap.
  */
@@ -588,11 +588,14 @@ function recordJobError(store, id, error) {
   });
 }
 
-function dispatchMerge(jobs, store, id, run) {
+/** Runs a merge gate after the ones before it. */
+function chainMerge(jobs, run) {
   const job = jobs.mergeChain.then(run);
   jobs.mergeChain = job.catch(() => {});
-  return dispatch(jobs, store, id, () => job);
+  return job;
 }
+
+const byAge = (a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
 
 /**
  * Runs one full queue cycle:/**
@@ -634,17 +637,9 @@ export async function tickOnce({
     const openPrTickets = store
       .listTickets()
       .filter((t) => t.status === "pr_open")
-      .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+      .sort(byAge);
     for (const ticket of openPrTickets) {
-      const res = await processPrSerial({
-        store,
-        ticket,
-        issue: issueById.get(ticket.id) || null,
-        config,
-        baseRef,
-        tracker,
-        deps,
-      });
+      const res = await processPr({ store, ticket, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, deps });
       mergeResults.push({ id: ticket.id, ...res });
     }
   }
@@ -706,7 +701,7 @@ export async function tickOnce({
     .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
 
   for (const ticket of newlyOpen) {
-    const res = await processPrSerial({
+    const res = await processPr({
       store,
       ticket,
       issue: issueById.get(ticket.id) || null,
@@ -750,12 +745,15 @@ async function dispatchCycle({ store, tracker, config, maxRetries, deps, jobs })
   const idle = (t) => !jobs.running.has(t.id);
 
   const mergeDispatched = [];
-  for (const ticket of store.listTickets().filter((t) => t.status === "pr_open" && idle(t))) {
+  for (const ticket of store.listTickets().filter((t) => t.status === "pr_open" && idle(t)).sort(byAge)) {
     mergeDispatched.push(ticket.id);
-    dispatchMerge(jobs, store, ticket.id, async () => {
-      const current = store.readTicket(ticket.id);
-      if (current?.status !== "pr_open") return;
-      await processPrSerial({ store, ticket: current, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, deps });
+    const gate = { store, issue: issueById.get(ticket.id) || null, config, baseRef, tracker, deps };
+    dispatch(jobs, store, ticket.id, async () => {
+      if (!(await reviewReadyPr({ ...gate, ticket }))) return;
+      await chainMerge(jobs, async () => {
+        const current = store.readTicket(ticket.id);
+        if (current?.status === "pr_open") await processPrSerial({ ...gate, ticket: current });
+      });
     });
   }
 
