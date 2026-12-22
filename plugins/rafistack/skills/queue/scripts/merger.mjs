@@ -308,7 +308,7 @@ export function getChangedFiles({ worktreePath, baseRef }) {
 }
 
 /** Runs a command without holding up the loop, which has other workers and tickets to serve meanwhile. */
-function runCommand(file, args, options = {}) {
+export function runCommand(file, args, options = {}) {
   // Node kills a command that prints more than maxBuffer, 1 MiB by default, which would fail a green check.
   const running = promisify(execFile)(file, args, { encoding: "utf8", maxBuffer: Infinity, ...options });
   running.child.stdin?.end();
@@ -546,13 +546,18 @@ export function formatEscalationComment({ ticket, reason, failedCheck }) {
     .join("\n");
 }
 
-function mergeLevelOf(config) {
+export function mergeLevelOf(config) {
   return config.queue?.defaultMergeLevel || "B";
 }
 
 function needsReview(config) {
   const review = config.queue?.review;
   return mergeLevelOf(config) === "B" && Boolean(review?.reviewers?.length) && review.mode !== "none";
+}
+
+/** Whether the ticket's PR passed its review, or needs none. The gate takes the approval away when the head changes. */
+export function isApproved(config, ticket) {
+  return !needsReview(config) || Boolean(ticket.reviewedHeadSha);
 }
 
 /**
@@ -562,7 +567,7 @@ function needsReview(config) {
  * the review already moved it on (a fix round, a retry or an escalation).
  */
 export async function reviewReadyPr({ store, ticket, issue, config, baseRef, tracker, deps = {} }) {
-  if (!needsReview(config) || ticket.reviewedHeadSha) return true;
+  if (isApproved(config, ticket)) return true;
   const getPr = deps.fetchPrStatus || fetchPrStatus;
   const reviewGate = deps.runQueueReviewGate || runQueueReviewGate;
 
@@ -633,12 +638,13 @@ function updateMergeTurn({ store, ticket, pr, decision, approved, now }) {
   }
 }
 
-function ticketWithMergeTurn({ store, exceptId, now }) {
+export function ticketWithMergeTurn({ store, exceptId = null, now }) {
   return store
     .listTickets()
     .find((t) => t.id !== exceptId && t.status === "pr_open" && t.mergeTurn && now - Date.parse(t.mergeTurn.since) < MERGE_TURN_MS);
 }
 
+/** Takes one PR through the merge gate. `train` is what `runMergeTrain` left to the single gates, null without trains. */
 export async function processPrSerial({
   store,
   ticket,
@@ -646,6 +652,7 @@ export async function processPrSerial({
   config,
   baseRef,
   tracker,
+  train = null,
   deps = {},
 }) {
   const release = store.acquireMergeLock();
@@ -672,7 +679,7 @@ export async function processPrSerial({
       // Someone pushed after the review, so the next cycle reviews the new head.
       ticket = store.transitionTicket(ticket.id, ticket.status, { reviewedHeadSha: null });
     }
-    const approved = !needsReview(config) || Boolean(ticket.reviewedHeadSha);
+    const approved = isApproved(config, ticket);
     updateMergeTurn({ store, ticket, pr, decision, approved, now });
 
     if (decision.action === "already_merged") {
@@ -710,6 +717,9 @@ export async function processPrSerial({
     if (decision.action === "rebase") {
       // A conflict goes to its worker right away; a branch that is only behind waits for its turn.
       if (!decision.conflicting && !approved) return { status: "waiting", reason: "Behind base; rebases once it is reviewed" };
+      if (!decision.conflicting && train && (train.active || train.solo !== ticket.id)) {
+        return { status: "waiting", reason: "Behind base; waits for a merge train" };
+      }
       const ahead = decision.conflicting ? null : ticketWithMergeTurn({ store, exceptId: ticket.id, now });
       if (ahead) return { status: "waiting", reason: `Behind base; rebases after ${ahead.id}, which is up to date` };
 
@@ -762,6 +772,8 @@ export async function processPrSerial({
 
     if (decision.action === "merge") {
       if (!approved) return { status: "waiting", reason: "Waiting for the review of this head" };
+      // Its merge would put the train behind and waste the train's CI run.
+      if (train?.active) return { status: "waiting", reason: "Waiting for the merge train on its way" };
 
       store.transitionTicket(ticket.id, "merging", {
         prUrl: pr.url || ticket.prUrl,

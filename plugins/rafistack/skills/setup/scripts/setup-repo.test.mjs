@@ -926,6 +926,14 @@ test("applyGlobalConfig and syncPstackSheets preserve live and dangling symlinks
   }
 });
 
+test("queue.mergeTrain is optional and needs a branch name and at least two PRs", () => {
+  const withTrain = (mergeTrain) => validateToolkitConfig({ ...DEFAULT_TOOLKIT, queue: { ...DEFAULT_TOOLKIT.queue, mergeTrain } });
+  assert.deepEqual(withTrain(undefined), []);
+  assert.deepEqual(withTrain({ branch: "chore/eng-9-merge-train", reference: "Part of ENG-9", maxPrs: 4 }), []);
+  assert.match(withTrain({ maxPrs: 4 }).join("\n"), /mergeTrain\.branch/);
+  assert.match(withTrain({ branch: "train", maxPrs: 1 }).join("\n"), /mergeTrain\.maxPrs/);
+});
+
 test("queue.review.maxFixRounds defaults to 3 and must be a non-negative integer", () => {
   assert.equal(DEFAULT_TOOLKIT.queue.review.maxFixRounds, 3);
   const zero = structuredClone(DEFAULT_TOOLKIT);
