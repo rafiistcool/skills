@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
 import { main } from "./cli.mjs";
-import { evaluateMergeGate, fetchPrStatus, processPrSerial, runQueueReviewGate, selectVerificationCommands } from "./merger.mjs";
+import { evaluateMergeGate, fetchPrStatus, processPrSerial, runQueueReviewGate, runRepoVerificationCommands, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
@@ -2181,5 +2181,15 @@ test("the --review-harness flag keeps the configured number of fix rounds", asyn
   } finally {
     console.log = log;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a check that passes stays green however much it prints", () => {
+  const worktreePath = makeTempDir("rafistack-queue-loud-check-");
+  try {
+    const config = makeConfig({ commands: { test: `node -e 'process.stdout.write("x".repeat(3 << 20))'` } });
+    assert.deepEqual(runRepoVerificationCommands({ worktreePath, config }), { ok: true, ran: ["commands.test"] });
+  } finally {
+    rmSync(worktreePath, { recursive: true, force: true });
   }
 });

@@ -298,7 +298,8 @@ export function runRepoVerificationCommands({ worktreePath, config = null, comma
   const ran = [];
   for (const item of selected) {
     try {
-      execFileSync("sh", ["-c", item.cmd], { cwd: worktreePath, stdio: "pipe", encoding: "utf8" });
+      // Node kills a command that prints more than maxBuffer, 1 MiB by default, which would fail a green check.
+      execFileSync("sh", ["-c", item.cmd], { cwd: worktreePath, stdio: "pipe", encoding: "utf8", maxBuffer: Infinity });
       ran.push(item.key);
     } catch (error) {
       const stderr = String(error.stderr || error.stdout || error.message || "").trim().slice(-600);
@@ -330,7 +331,10 @@ export function rebaseAndPushWorktree({ worktreePath, branch, baseRef, config = 
   const verify = runRepoVerificationCommands({ worktreePath, config, commands, changedFiles });
   if (!verify.ok) return verify;
 
-  execFileSync("git", ["-C", worktreePath, "push", "--force-with-lease", "origin", branch], { stdio: "pipe" });
+  execFileSync("git", ["-C", worktreePath, "push", "--force-with-lease", "origin", branch], {
+    stdio: "pipe",
+    maxBuffer: Infinity, // The repo's pre-push hook prints here too.
+  });
   const headSha = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
