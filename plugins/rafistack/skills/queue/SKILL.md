@@ -64,6 +64,12 @@ Right after a push, GitHub has not attached the checks to the new head yet. The 
 - The head has no check at all. After 10 minutes the gate goes on, so a repository without CI still merges.
 - A check that the base branch requires (ruleset or branch protection) is not attached yet, even when other checks are green. This wait has no time limit.
 
+When the base branch requires up-to-date PRs, every merge puts the other PRs behind. The gate then rebases one PR at a time:
+
+- A PR that is up to date and waits for its checks or its merge has the turn. PRs that are only behind wait for it, for at most 45 minutes. A PR that conflicts does not wait, so its worker can resolve the conflict early.
+- After a rebase the PR's own CI judges the new head. The queue runs no local checks and pushes with `--no-verify`, because the pre-push hook would test the same commit again.
+- In a repository without CI (no check on the PR and none required) the queue runs the configured commands of the changed packages before it pushes. The loop goes on with other tickets meanwhile.
+
 When GitHub refuses a merge, the gate reads the PR again. If checks are pending or missing by then, or the branch is behind, the ticket goes back to `pr_open` and costs no attempt. Only a refusal of a PR that still passes the gate counts as a failure.
 
 ## Review gate
@@ -94,6 +100,6 @@ A `t3` reviewer settles its own thread when its verdict is written, so finished 
 
 ## Operating rules
 
-- Never merge PRs by hand during `/queue` — `scripts/cli.mjs` owns serial Merge-Level B/C integration behind its merge lock (including optional cross-provider review gates and path-scoped monorepo rebase verification) while workers stay on Merge Level A.
+- Never merge PRs by hand during `/queue` — `scripts/cli.mjs` owns serial Merge-Level B/C integration behind its merge lock (including optional cross-provider review gates and the rebase order) while workers stay on Merge Level A.
 - Before starting a continuous loop (`start` without `--once`), run `plan` first and report the active spec, selected frontier tickets, configured limits (`maxConcurrentSpecs` / `maxConcurrentTickets`), and merge level.
 - When reporting `brief` or `status`, highlight merged PRs, any Level-A PRs waiting for manual merge, every `waiting` ticket with its T3 thread link, every `fixing` ticket with its fix round, and every `needs-human` ticket with its failed check, cause, PR URL, and log path.

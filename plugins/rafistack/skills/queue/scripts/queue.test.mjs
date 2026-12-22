@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { DEFAULT_TOOLKIT } from "../../setup/scripts/setup-repo.mjs";
 import { main } from "./cli.mjs";
-import { evaluateMergeGate, fetchPrStatus, processPrSerial, runQueueReviewGate, runRepoVerificationCommands, selectVerificationCommands } from "./merger.mjs";
+import { evaluateMergeGate, fetchPrStatus, MERGE_TURN_MS, processPrSerial, rebaseAndPushWorktree, runQueueReviewGate, runRepoVerificationCommands, selectVerificationCommands } from "./merger.mjs";
 import { buildStatusReport, createJobs, formatMorningBrief, resumeFixLoop, runReviewFix, settleJobs, tickOnce } from "./runner.mjs";
 import { selectFrontier } from "./scheduler.mjs";
 import { QueueStore, ticketBranchName } from "./state.mjs";
@@ -2184,12 +2184,189 @@ test("the --review-harness flag keeps the configured number of fix rounds", asyn
   }
 });
 
-test("a check that passes stays green however much it prints", () => {
+test("a check that passes stays green however much it prints", async () => {
   const worktreePath = makeTempDir("rafistack-queue-loud-check-");
   try {
     const config = makeConfig({ commands: { test: `node -e 'process.stdout.write("x".repeat(3 << 20))'` } });
-    assert.deepEqual(runRepoVerificationCommands({ worktreePath, config }), { ok: true, ran: ["commands.test"] });
+    assert.deepEqual(await runRepoVerificationCommands({ worktreePath, config }), { ok: true, ran: ["commands.test"] });
   } finally {
     rmSync(worktreePath, { recursive: true, force: true });
+  }
+});
+
+/** A clone whose ticket branch is behind origin/main, with a pre-push hook that refuses every push. */
+function behindBranchFixture(prefix) {
+  const dir = makeTempDir(prefix);
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  const origin = join(dir, "origin.git");
+  const clone = join(dir, "clone");
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  execFileSync("git", ["clone", "-q", origin, clone], { stdio: "pipe" });
+  git(clone, "config", "user.name", "t");
+  git(clone, "config", "user.email", "t@t");
+  const commit = (file) => {
+    writeFileSync(join(clone, file), file);
+    git(clone, "add", "-A");
+    git(clone, "commit", "-q", "-m", file);
+  };
+  git(clone, "switch", "-q", "-c", "main");
+  commit("base");
+  git(clone, "push", "-q", "origin", "main");
+  git(clone, "switch", "-q", "-c", "feature/a");
+  commit("a");
+  git(clone, "push", "-q", "origin", "feature/a");
+  git(clone, "switch", "-q", "main");
+  commit("newer");
+  git(clone, "push", "-q", "origin", "main");
+  git(clone, "switch", "-q", "feature/a");
+  const setHook = (body) => writeFileSync(join(clone, ".git/hooks/pre-push"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const pushedFiles = () => git(origin, "ls-tree", "--name-only", "feature/a").split("\n");
+  return { dir, clone, setHook, pushedFiles };
+}
+
+test("a rebased PR with CI is pushed without running its checks here", async () => {
+  const f = behindBranchFixture("rafistack-q-ci-verifies-");
+  try {
+    f.setHook("exit 1");
+    const result = await rebaseAndPushWorktree({
+      worktreePath: f.clone,
+      branch: "feature/a",
+      baseRef: "origin/main",
+      config: makeConfig({ commands: { test: "exit 1" } }),
+      ciVerifies: true,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(f.pushedFiles(), ["a", "base", "newer"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a rebased PR without CI runs its checks and the pre-push hook here, and the loop goes on meanwhile", async () => {
+  const f = behindBranchFixture("rafistack-q-local-verifies-");
+  // Each command waits for a file that only a loop that still runs can write.
+  const waitForLoop = `rm -f "${join(f.dir, "from-loop")}"; while [ ! -f "${join(f.dir, "from-loop")}" ]; do sleep 0.02; done`;
+  const loop = setInterval(() => {
+    writeFileSync(join(f.dir, "from-loop"), "");
+  }, 20);
+  const args = { worktreePath: f.clone, branch: "feature/a", baseRef: "origin/main" };
+  try {
+    f.setHook(`${waitForLoop}; touch "${join(f.dir, "hook-ran")}"`);
+    const red = await rebaseAndPushWorktree({ ...args, config: makeConfig({ commands: { test: "echo broken >&2; exit 1" } }) });
+    assert.deepEqual(red, { ok: false, failedCheck: "commands.test", detail: "broken" });
+    assert.deepEqual(f.pushedFiles(), ["a", "base"], "a red check keeps the branch from being pushed");
+
+    const green = await rebaseAndPushWorktree({ ...args, config: makeConfig({ commands: { test: waitForLoop } }) });
+    assert.equal(green.ok, true);
+    assert.ok(existsSync(join(f.dir, "hook-ran")));
+    assert.deepEqual(f.pushedFiles(), ["a", "base", "newer"]);
+  } finally {
+    clearInterval(loop);
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+/** PRs on a base branch that requires up-to-date branches: a merge puts all others behind. */
+function strictBaseFixture(prefix, prs) {
+  const dir = makeTempDir(prefix);
+  const store = new QueueStore(join(dir, "state"), dir);
+  for (const [i, pr] of prs.entries()) {
+    pr.number = i + 1;
+    pr.head = `${pr.id}-0`;
+    store.createTicket({ id: pr.id, specId: null, title: pr.id, maxRetries: 2, branch: `feature/${pr.id}` });
+    store.transitionTicket(pr.id, "running", { attempt: 1, threadId: `mcp:${pr.id}` });
+    store.transitionTicket(pr.id, "pr_open", { prUrl: `https://github.com/acme/repo/pull/${pr.number}`, prNumber: pr.number });
+  }
+  const state = { now: Date.parse("2026-12-22T22:00:00Z"), rebased: [], merged: [] };
+  const deps = {
+    now: () => state.now,
+    findWorktreeForBranch: ({ branch }) => `/wt/${branch}`,
+    cleanupWorktree: () => {},
+    fetchPrStatus: ({ prRef }) => {
+      const pr = prs.find((p) => p.number === prRef);
+      return {
+        number: pr.number,
+        state: pr.merged ? "MERGED" : "OPEN",
+        mergeable: pr.merge === "DIRTY" ? "CONFLICTING" : pr.merge === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE",
+        mergeStateStatus: pr.merge,
+        headRefOid: pr.head,
+        statusCheckRollup: [{ name: "ci-ok", status: pr.ci === "pending" ? "IN_PROGRESS" : "COMPLETED", conclusion: pr.ci === "pending" ? "" : "SUCCESS" }],
+      };
+    },
+    rebaseAndPushWorktree: ({ branch, ciVerifies }) => {
+      const pr = prs.find((p) => branch === `feature/${p.id}`);
+      state.rebased.push(pr.id);
+      assert.equal(ciVerifies, true);
+      pr.head = `${pr.id}-${state.rebased.length}`;
+      Object.assign(pr, { merge: "BLOCKED", ci: "pending" });
+      return { ok: true, headSha: pr.head };
+    },
+    mergePrByHead: ({ prNumber }) => {
+      for (const pr of prs) {
+        if (pr.number === prNumber) pr.merged = true;
+        else pr.merge = "BEHIND";
+      }
+      state.merged.push(prs.find((p) => p.number === prNumber).id);
+    },
+  };
+  const config = makeConfig({ queue: { harness: "t3", defaultMergeLevel: "C" } });
+  const gate = (id) => processPrSerial({ store, ticket: store.readTicket(id), issue: null, config, baseRef: "origin/main", deps });
+  return { dir, state, gate };
+}
+
+test("only one PR at a time is rebased onto a new base; the next one follows once it merged", async () => {
+  const [a, b, c] = [
+    { id: "A", merge: "BEHIND", ci: "green" },
+    { id: "B", merge: "BEHIND", ci: "green" },
+    { id: "C", merge: "BEHIND", ci: "green" },
+  ];
+  const f = strictBaseFixture("rafistack-q-turn-", [a, b, c]);
+  try {
+    assert.equal((await f.gate("A")).status, "rebased");
+    assert.match((await f.gate("B")).reason, /rebases after A/);
+    a.merge = "UNKNOWN"; // GitHub still works out the pushed head.
+    assert.equal((await f.gate("A")).status, "waiting");
+    assert.equal((await f.gate("C")).status, "waiting");
+    Object.assign(a, { merge: "CLEAN", ci: "green" });
+    assert.equal((await f.gate("A")).status, "merged");
+    assert.equal((await f.gate("B")).status, "rebased");
+    assert.equal((await f.gate("C")).status, "waiting");
+    assert.deepEqual(f.state.rebased, ["A", "B"]);
+    assert.deepEqual(f.state.merged, ["A"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a PR that is up to date and still runs CI keeps the others from rebasing until it falls behind itself", async () => {
+  const a = { id: "A", merge: "BLOCKED", ci: "pending" };
+  const b = { id: "B", merge: "BEHIND", ci: "green" };
+  const f = strictBaseFixture("rafistack-q-turn-behind-", [a, b]);
+  try {
+    await f.gate("A");
+    assert.equal((await f.gate("B")).status, "waiting");
+    a.merge = "BEHIND"; // Someone merged a PR by hand.
+    assert.equal((await f.gate("A")).status, "rebased");
+    assert.equal((await f.gate("B")).status, "waiting");
+    assert.deepEqual(f.state.rebased, ["A"]);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("a conflicting PR does not wait for its turn, and a CI run that never ends gives the turn away", async () => {
+  const a = { id: "A", merge: "BLOCKED", ci: "pending" };
+  const b = { id: "B", merge: "BEHIND", ci: "green" };
+  const c = { id: "C", merge: "DIRTY", ci: "green" };
+  const f = strictBaseFixture("rafistack-q-turn-limit-", [a, b, c]);
+  try {
+    await f.gate("A");
+    assert.equal((await f.gate("B")).status, "waiting");
+    f.state.now += MERGE_TURN_MS;
+    assert.equal((await f.gate("B")).status, "rebased");
+    assert.equal((await f.gate("C")).status, "rebased");
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
   }
 });
