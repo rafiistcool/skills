@@ -4,6 +4,7 @@
 * **Stand:** 2026-12-06
 * **Plugin-Slug / Repo-Name:** `rafistack` (Anzeigename: **Rafi Stack**)
 * **Ziel-Harnesses:** Antigravity *(aktueller Hauptfokus)*, Claude Code, Codex — jeweils unter **T3 Code**
+* **Nachtrag 2026-12-27:** Die Ticket-Queue (`queue`, `tools/queue`, Merge-Stufen) wurde entfernt. Die Abschnitte dazu beschreiben den früheren Stand.
 * **Sprache:** Alle Skill-Texte, Playbooks, Skripte und Repo-Dokumentationen auf **Englisch**; persönliche Ausgabesprache (z. B. Deutsch) über lokale Nutzer-Config
 
 ---

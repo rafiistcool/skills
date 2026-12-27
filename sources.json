@@ -373,10 +373,6 @@
       "commit": "7a08148e166b5a0f1596f831bfb7aa66234489c5",
       "modified": false
     },
-    "queue": {
-      "source": "rafistack",
-      "modified": false
-    },
     "recall": {
       "source": "pstack-claude",
       "upstreamPath": "plugins/pstack/skills/recall",
