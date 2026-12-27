@@ -1,6 +1,6 @@
 # Runtime notes
 
-Verified behavior for Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) under T3 Code. Each entry records commands and paths observed on this machine and feeds the design of `/setup` and `tools/queue`.
+Verified behavior for Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) under T3 Code. Each entry records commands and paths observed on this machine and feeds the design of `/setup`.
 
 ## Plugin discovery and T3 Code isolation
 
@@ -14,7 +14,7 @@ Verified behavior for Antigravity (`agy`), Claude Code (`claude`), and Codex (`c
 
 Measured with `node tools/build-check.mjs` and verified inside a live T3 Code Antigravity subagent:
 
-- Total skills before adding `setup`, `queue`, and `debrief`: 77.
+- Total skills before adding `setup` and `debrief`: 77.
 - Public model-invoked skills: 47 (9,824 description characters excluding principles, 14,187 total).
 - Principle skills (`user-invocable: false`): 24.
 - Manual-only skills (`disable-model-invocation: true`): 6 (`grill-me`, `handoff`, `improve-codebase-architecture`, `retro`, `to-spec`, `to-tickets`). Antigravity excludes all 6 from the model `<skills>` catalog until explicitly invoked.
@@ -27,16 +27,15 @@ Measured with `node tools/build-check.mjs` and verified inside a live T3 Code An
 - **Codex:** Ships `SessionStart` in `hooks/codex-hooks.json` and supports project-level `Stop` hooks in `.codex/hooks.json` (blocks stop with `{"decision": "block", "reason": "..."}`; check `stop_hook_active`).
 - **Local-first hooks rule for `/setup` and `/debrief`:** Slow locally runnable checks (clippy, builds, full tests) belong in end-of-turn `Stop` hooks and Git `pre-push` hooks so local hardware catches failures before CI; reserve `ciOnly` strictly for checks that cannot run locally. Keep `.agents/toolkit.json` commands and Git `pre-push` hooks as the portable baseline across all three runtimes.
 
-## Worktrees under T3 Code, `pstack`, and `tools/queue`
+## Worktrees under T3 Code and `pstack`
 
 `pstack` playbooks (`feature.md`, `opening-a-pr.md`) assume a worker can run `git worktree add` for child agents. T3 Code forbids shell-created worktrees for children because they do not bind to T3 Code threads or delegates. Follow these rules instead:
 
 1. **Interactive T3 Code sessions (native Antigravity subagents):** Pass `Workspace: "share"` or `Workspace: "branch"` to `invoke_subagent` when a writing subagent needs isolation. Do not run `git worktree add` for it.
 2. **Interactive T3 Code sessions (cross-provider or worktree delegates):** Call `delegate_task` with `isolation: "worktree"`.
 3. **Interactive T3 Code top-level threads:** Set `workspaceStrategy` on thread launch rather than creating a worktree in the shell.
-4. **Autonomous `tools/queue` runs:** `tools/queue` runs outside interactive T3 Code threads. It creates and removes one dedicated Git worktree and branch per Linear issue, starts one fresh headless worker in that directory at Merge Level A (ready PR, no nested worktrees), and merges ready PRs serially at Merge Level B or C.
 
-## Headless CLI invocation for `tools/queue`
+## Headless CLI invocation
 
 Verified from `agy --help`, `claude --help`, and `codex exec --help`:
 
@@ -46,6 +45,6 @@ Verified from `agy --help`, `claude --help`, and `codex exec --help`:
 
 ## Cross-provider reviews and monorepo verification
 
-- **Machine-local model and review routing (`~/.config/rafistack/config.json`):** Stores `defaultHarness`, `defaultModel`, `defaultEffort`, `roles`, and `reviews` (`interrogate`, `thermos`, `arena`, and `queueGate`). Committed `.agents/toolkit.json` keeps `queue.harness` empty by default so developers can freely switch providers and models per thread or per queue run (`--harness`, `--model`, `--effort`, `--review-harness`, `--review-model`). Running `setup-repo.mjs apply-global` or `setup-repo.mjs sync-pstack` automatically generates native `pstack-models.md` sheets for Claude Code, Antigravity, and Codex and wires the `@`-include into `~/.claude/CLAUDE.md`, so users do not need a separate `/setup-pstack` run.
+- **Machine-local model and review routing (`~/.config/rafistack/config.json`):** Stores `defaultHarness`, `defaultModel`, `defaultEffort`, `roles`, and `reviews` (`interrogate`, `thermos`, and `arena`). Running `setup-repo.mjs apply-global` or `setup-repo.mjs sync-pstack` automatically generates native `pstack-models.md` sheets for Claude Code, Antigravity, and Codex and wires the `@`-include into `~/.claude/CLAUDE.md`, so users do not need a separate `/setup-pstack` run.
 - **Interactive T3 Code sessions:** `/interrogate`, `/thermos`, and `/arena` read `~/.config/rafistack/config.json` and dispatch cross-provider seats via `delegate_task` (`orchestrator_capabilities` once first) when a seat targets another provider.
-- **Monorepo packages and `baseBranch`:** `.agents/toolkit.json` supports `queue.baseBranch` (for non-`main` integration lines) and path-scoped `packages` with `ciOnly` and `skip`, so workers and `merger.mjs` run only locally runnable checks for modified subfolders.
+- **Monorepo packages:** `.agents/toolkit.json` supports path-scoped `packages` with `ciOnly` and `skip`, so agents run only locally runnable checks for modified subfolders.

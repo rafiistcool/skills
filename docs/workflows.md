@@ -1,6 +1,6 @@
 # Rafi Stack workflow guide
 
-Use this guide to pick the right `rafistack` skill or command for any task. Every one of the 81 bundled skills maps to a concrete workflow below.
+Use this guide to pick the right `rafistack` skill or command for any task. Every one of the 80 bundled skills maps to a concrete workflow below.
 
 ## Contents
 
@@ -23,35 +23,26 @@ Find your current situation in the left column and run the matching workflow.
 | Configure a new repository | `/setup` | [Workflow 1: Setup](#workflow-1-setup) |
 | Plan a new feature from scratch | `/grill-me` | [Workflow 2: Plan](#workflow-2-plan) |
 | Find deep-module refactoring targets | `/improve-codebase-architecture` | [Workflow 2: Plan](#workflow-2-plan) |
-| Run a batch of Linear tickets overnight | `/queue plan`, then `/queue start` | [Workflow 3: Autonomous queue](#workflow-3-autonomous-queue) |
-| Check merged PRs and blockers | `/queue brief` | [Workflow 3: Autonomous queue](#workflow-3-autonomous-queue) |
-| Understand an unfamiliar subsystem | `/how`, `/why`, or `/teach` | [Workflow 4: Codebase onboarding](#workflow-4-codebase-onboarding) |
-| Recover context after stepping away | `/recall` | [Workflow 4: Codebase onboarding](#workflow-4-codebase-onboarding) |
-| Build a single feature, bug fix, or migration in chat | Describe the task (`poteto-mode` activates for unclear bugs, performance, large, or risky work) | [Workflow 5: Interactive engineering](#workflow-5-interactive-engineering) |
-| Clean a branch, audit security, and land a PR | `/deslop`, `/no-comments`, `/thermos`, `/babysit` | [Workflow 6: PR polishing and CI](#workflow-6-pr-polishing-and-ci) |
-| Build an app test driver or formal model | `/create-verification-skill` or `/create-formal-verification-skill` | [Workflow 7: Verification and formal models](#workflow-7-verification-and-formal-models) |
-| Turn failed runs into permanent repo checks | `/debrief` | [Workflow 8: Debrief and documentation](#workflow-8-debrief-and-documentation) |
-| Cut bloat from `AGENTS.md`, `CLAUDE.md`, or skills | `/no-prose` | [Workflow 8: Debrief and documentation](#workflow-8-debrief-and-documentation) |
-| Clarify a prompt, recap a chat, or hand off | `/reframe`, `/sharpen`, `/ketchup`, `/handoff` | [Workflow 9: Chat clarity and handoffs](#workflow-9-chat-clarity-and-handoffs) |
+| Understand an unfamiliar subsystem | `/how`, `/why`, or `/teach` | [Workflow 3: Codebase onboarding](#workflow-3-codebase-onboarding) |
+| Recover context after stepping away | `/recall` | [Workflow 3: Codebase onboarding](#workflow-3-codebase-onboarding) |
+| Build a single feature, bug fix, or migration in chat | Describe the task (`poteto-mode` activates for unclear bugs, performance, large, or risky work) | [Workflow 4: Interactive engineering](#workflow-4-interactive-engineering) |
+| Clean a branch, audit security, and land a PR | `/deslop`, `/no-comments`, `/thermos`, `/babysit` | [Workflow 5: PR polishing and CI](#workflow-5-pr-polishing-and-ci) |
+| Build an app test driver or formal model | `/create-verification-skill` or `/create-formal-verification-skill` | [Workflow 6: Verification and formal models](#workflow-6-verification-and-formal-models) |
+| Turn failed runs into permanent repo checks | `/debrief` | [Workflow 7: Debrief and documentation](#workflow-7-debrief-and-documentation) |
+| Cut bloat from `AGENTS.md`, `CLAUDE.md`, or skills | `/no-prose` | [Workflow 7: Debrief and documentation](#workflow-7-debrief-and-documentation) |
+| Clarify a prompt, recap a chat, or hand off | `/reframe`, `/sharpen`, `/ketchup`, `/handoff` | [Workflow 8: Chat clarity and handoffs](#workflow-8-chat-clarity-and-handoffs) |
 
 ## How the system runs
 
-Two layers divide the work cleanly.
-
-- `tools/queue` is a deterministic Node.js script. It reads Linear or local `.scratch/` tickets, enforces concurrency limits, creates isolated Git worktrees, retries failures, merges pull requests one at a time, and escalates unresolved failures to `needs-human`.
-- `poteto-mode` runs inside each ticket worker and inside normal interactive chats. It handles architecture, implementation, verification, code cleanup, and opening ready pull requests.
+`poteto-mode` handles architecture, implementation, verification, code cleanup, and opening ready pull requests. You decide what gets merged.
 
 ```mermaid
 flowchart LR
     P["Plan: /grill-me, /to-spec, /to-tickets"] --> L["Tracker: ready-for-agent"]
-    L --> Q["tools/queue: enforce spec and ticket limits"]
-    Q --> W["Isolated worktree + poteto-mode worker"]
-    W --> PR["Ready PR (Merge Level A)"]
-    PR --> M["Serial merge gate (Level B or C)"]
-    M -->|Checks pass| D["Merged and closed"]
-    M -->|Retries exhausted| H["needs-human with diagnosis"]
+    L --> W["Session with poteto-mode, one issue at a time"]
+    W --> PR["Ready PR"]
+    PR --> D["You review and merge"]
     D --> DB["/debrief: checks, hooks, skill diffs"]
-    H --> DB
 ```
 
 ### Cleanup skills compared
@@ -75,7 +66,7 @@ Each cleanup skill operates on one specific target.
 
 **Steps.**
 
-1. Run `/setup` in the target repository. Confirm or adjust the tracker, concurrency limits (`1` spec and `5` tickets by default), merge level (`B` by default), runtime, and verification commands.
+1. Run `/setup` in the target repository. Confirm or adjust the tracker, models, and verification commands.
 2. Commit the generated `.agents/toolkit.json`. Keep `.agents/toolkit.local.json` untracked in `.gitignore` for local overrides.
 3. Run `/setup-pstack` if you want per-role model overrides or want to disable the `SessionStart` routing hook.
 4. Run `/poteto-help` when you want help picking a `pstack` playbook, or `/automate-me` when you want to capture personal preferences from past transcripts into a custom skill.
@@ -105,30 +96,7 @@ Each cleanup skill operates on one specific target.
 
 ## Stage 3: Build
 
-### Workflow 3: Autonomous queue
-
-**When to use.** Run after `/to-tickets` when you want agents to execute a spec autonomously.
-
-**Skills.** `queue`, `poteto-mode`, `typescript-best-practices`, and all 24 `principle-*` skills
-
-**Steps.**
-
-1. Export `LINEAR_API_KEY` when using Linear.
-2. Run `/queue plan` to inspect which spec and unblocked tickets will start next.
-3. Run `/queue start --once` for one test cycle, or `/queue start` for the continuous loop. Each worker runs in an isolated Git worktree with `poteto-mode`, applies `typescript-best-practices` on `.ts` and `.tsx` files, loads relevant `principle-*` skills, and opens a ready PR at Merge Level A.
-4. Let `tools/queue` rebase and merge ready PRs serially at Merge Level B or C.
-5. Run `/queue brief` to review merged PRs, Level-A PRs waiting on your click, and any `needs-human` escalations.
-6. Run `/queue pause` to stop new dispatches. After fixing a blocked ticket, run `/queue resume --retry <ticket-id>`.
-
-Override limits or merge level for a single shell run without editing `.agents/toolkit.json`:
-
-```bash
-./tools/queue start --repo /path/to/project --merge-level A --max-specs 1 --max-tickets 3
-```
-
-**Output.** Merged PRs on the default branch, closed tracker issues, and diagnostic logs for any `needs-human` ticket.
-
-### Workflow 4: Codebase onboarding
+### Workflow 3: Codebase onboarding
 
 **When to use.** Run before editing unfamiliar code or when resuming work after a break.
 
@@ -143,7 +111,7 @@ Override limits or merge level for a single shell run without editing `.agents/t
 
 **Output.** A cited mental model of the subsystem or a current-state brief before you write code.
 
-### Workflow 5: Interactive engineering
+### Workflow 4: Interactive engineering
 
 **When to use.** Run for single features, bug fixes, refactors, performance work, or migrations handled directly in chat.
 
@@ -166,7 +134,7 @@ Override limits or merge level for a single shell run without editing `.agents/t
 
 ## Stage 4: Ship and verify
 
-### Workflow 6: PR polishing and CI
+### Workflow 5: PR polishing and CI
 
 **When to use.** Run between finishing code and merging a pull request.
 
@@ -182,7 +150,7 @@ Override limits or merge level for a single shell run without editing `.agents/t
 
 **Output.** A clean, audited, green pull request ready to merge.
 
-### Workflow 7: Verification and formal models
+### Workflow 6: Verification and formal models
 
 **When to use.** Run when a repository lacks an automated user-level driver or when high-stakes concurrency needs more than unit tests.
 
@@ -203,15 +171,15 @@ Override limits or merge level for a single shell run without editing `.agents/t
 
 ## Stage 5: Learn and maintain
 
-### Workflow 8: Debrief and documentation
+### Workflow 7: Debrief and documentation
 
-**When to use.** Run after a finished spec, a failed queue batch, or whenever agent docs grow noisy.
+**When to use.** Run after a finished spec or whenever agent docs grow noisy.
 
 **Skills.** `debrief`, `no-prose`, `unslop`, `technical-writing`, `writing-for-agents`, `retro`, `reflect`, `correct`
 
 **Steps.**
 
-1. Run `/debrief` after a spec or session. It runs `collect-evidence.mjs` over queue logs, failed checks, git reverts, and repo guardrails, then groups approved proposals into three targets: target repository, machine-local hooks, and `rafistack` skills.
+1. Run `/debrief` after a spec or session. It runs `collect-evidence.mjs` over git reverts, repeated fixes, and repo guardrails, then groups approved proposals into three targets: target repository, machine-local hooks, and `rafistack` skills.
 2. Escalate fixes from highest lever to lowest: repo checks first, runtime hooks second, skill diffs third, and short prose last.
 3. Run `/no-prose` when `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` exceeds 4 KB or repeats rules that code already enforces.
 4. Use `/technical-writing` with `/unslop` for human-facing docs, and `/writing-for-agents` when editing any skill or root agent file.
@@ -219,7 +187,7 @@ Override limits or merge level for a single shell run without editing `.agents/t
 
 **Output.** New deterministic checks, hooks, or leaner agent instructions backed by real run evidence.
 
-### Workflow 9: Chat clarity and handoffs
+### Workflow 8: Chat clarity and handoffs
 
 **When to use.** Run on demand during interactive sessions to sharpen prompts, simplify explanations, catch up, or switch chats.
 
@@ -246,20 +214,11 @@ All 24 `principle-*` skills set `user-invocable: false`. You do not run them as 
 
 ## Reference
 
-### Merge levels
-
-| Level | Worker behavior | Queue behavior | Best for |
-| --- | --- | --- | --- |
-| `A` | Opens verified ready PR | Marks `ready_for_human` so a human clicks merge | Risky migrations and sensitive security changes |
-| `B` (default) | Opens verified ready PR | Rebases serially, requires green CI and review gate, merges with `--match-head-commit` | Standard autonomous feature batches |
-| `C` | Opens verified ready PR | Rebases serially, requires green CI only, merges serially | Explicitly approved low-risk routine batches |
-
 ### Configuration precedence
 
 Settings merge in this order, where later entries override earlier ones.
 
-1. Built-in defaults (`maxConcurrentSpecs: 1`, `maxConcurrentTickets: 5`, `defaultMergeLevel: "B"`, `harness: "antigravity"`)
+1. Built-in defaults (`defaultHarness: "antigravity"`)
 2. Machine-local user config at `~/.config/rafistack/config.json`
 3. Committed repository config at `.agents/toolkit.json`
 4. Gitignored local repo override at `.agents/toolkit.local.json`
-5. CLI flags passed to `tools/queue` (`--merge-level`, `--max-specs`, `--max-tickets`, `--harness`)

@@ -28,7 +28,6 @@ import {
   resolveEffectiveConfig,
   syncPstackSheets,
   validateGlobalConfig,
-  DEFAULT_TOOLKIT,
   validateToolkitConfig,
 } from "./setup-repo.mjs";
 
@@ -138,9 +137,7 @@ test("applyToolkit is idempotent, preserves manual edits, and updates .gitignore
     assert.equal(first.changed, true);
     assert.equal(first.gitignoreUpdated, true);
     assert.equal(first.config.tracker.team, "ENG");
-    assert.equal(first.config.queue.defaultMergeLevel, "B");
-    assert.equal(first.config.queue.maxConcurrentSpecs, 1);
-    assert.equal(first.config.queue.maxConcurrentTickets, 5);
+    assert.equal(first.config.queue, undefined);
 
     // Second run with same patch is a clean no-op.
     const second = applyToolkit(
@@ -190,83 +187,49 @@ test("resolveEffectiveConfig layers global config, project toolkit, and local ov
     applyToolkit(dir, { tracker: { team: "CORE" } }, { home: fakeHome, env: {} });
     writeFileSync(
       join(dir, ".agents", "toolkit.local.json"),
-      JSON.stringify({ queue: { maxConcurrentTickets: 2, harness: "codex" } }),
+      JSON.stringify({ commands: { test: "npm test" } }),
     );
 
     const eff = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
     assert.equal(eff.user.language, "de");
     assert.equal(eff.config.tracker.team, "CORE");
-    assert.equal(eff.config.queue.harness, "codex");
-    assert.equal(eff.config.queue.maxConcurrentTickets, 2);
-    assert.equal(eff.config.queue.maxConcurrentSpecs, 1);
+    assert.equal(eff.config.commands.test, "npm test");
+    assert.equal(eff.user.defaultHarness, "claude");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });
 
-test("validateToolkitConfig rejects invalid merge level, harness, provider, and concurrency", () => {
+test("validateToolkitConfig rejects invalid plugin, tracker, commands, packages, and checks", () => {
   const errors = validateToolkitConfig({
     plugin: "wrong",
     tracker: { provider: "jira", team: 42, labels: { ready: "", blocked: "needs-human" } },
-    queue: { maxConcurrentSpecs: 0, maxConcurrentTickets: -1, defaultMergeLevel: "Z", harness: "vim", effort: "ultra" },
     commands: { test: 123, testFast: "", lint: "", typecheck: "", build: "", ciOnly: ["bogus"] },
     packages: { web: { path: "", commands: { unknownKey: "x" }, ciOnly: ["nope"] } },
     checks: { languageChecks: [""] },
   });
-  assert.ok(errors.length >= 12, `expected >= 12 validation errors, got ${errors.length}: ${errors.join("; ")}`);
-});
-
-test("validateToolkitConfig checks queue.branch and queue.prReference", () => {
-  const valid = structuredClone(DEFAULT_TOOLKIT);
-  valid.queue.branch = { template: "{type}/{id}-{slug}", types: { Bug: "fix" }, defaultType: "feature" };
-  valid.queue.prReference = "Fixes {id}";
-  assert.deepEqual(validateToolkitConfig(valid), []);
-
-  const invalid = structuredClone(DEFAULT_TOOLKIT);
-  invalid.queue.branch = { template: "{type}/{slug}", types: { Bug: "Fix It" }, defaultType: "" };
-  invalid.queue.prReference = 7;
-  const errors = validateToolkitConfig(invalid);
-  for (const field of ["queue.branch.template", "queue.branch.types.Bug", "queue.branch.defaultType", "queue.prReference"]) {
+  for (const field of ["plugin", "tracker.provider", "tracker.team", "tracker.labels.ready", "commands.test", "commands.ciOnly", "packages.web", "checks.languageChecks"]) {
     assert.ok(errors.some((e) => e.startsWith(field)), `expected an error for ${field}: ${errors.join("; ")}`);
   }
 });
 
-test("the t3 harness is valid for the queue and its review gate only, with a <provider>/<model> model", () => {
-  const valid = structuredClone(DEFAULT_TOOLKIT);
-  valid.queue.harness = "t3";
-  valid.queue.model = "claudeAgent/claude-opus-5-5";
-  valid.queue.review = { mode: "single", reviewers: [{ harness: "t3", model: "", effort: "high" }] };
-  assert.deepEqual(validateToolkitConfig(valid), []);
-
-  const badModel = structuredClone(valid);
-  badModel.queue.model = "opus";
-  assert.ok(validateToolkitConfig(badModel).some((e) => e.startsWith("queue.model")));
-
-  const globalErrors = validateGlobalConfig({
-    roles: { feature: { harness: "t3", model: "claudeAgent/claude-opus-5-5" } },
-    reviews: { queueGate: { reviewers: [{ harness: "t3", model: "claudeAgent/claude-opus-5-5" }] } },
-  });
-  assert.ok(globalErrors.some((e) => e.startsWith("roles.feature.harness")), globalErrors.join("; "));
-  assert.ok(!globalErrors.some((e) => e.startsWith("reviews.queueGate")), globalErrors.join("; "));
-});
-
-test("resolveEffectiveConfig leaves an empty t3 model empty instead of applying the global defaultModel", () => {
-  const dir = makeTempDir("rafistack-setup-t3-");
-  const fakeHome = makeTempDir("rafistack-setup-t3-home-");
+test("settings of the removed ticket queue stay in the files and do no harm", () => {
+  const dir = makeTempDir("rafistack-setup-legacy-");
+  const fakeHome = makeTempDir("rafistack-setup-legacy-home-");
   try {
     initGitRepo(dir);
     mkdirSync(join(fakeHome, ".config", "rafistack"), { recursive: true });
     writeFileSync(
       join(fakeHome, ".config", "rafistack", "config.json"),
-      JSON.stringify({ defaultHarness: "claude", defaultModel: "opus", defaultEffort: "high" }),
+      JSON.stringify({ reviews: { queueGate: { enabled: true, reviewers: [{ harness: "t3", model: "" }] } } }),
     );
-    applyToolkit(dir, { tracker: { team: "CORE" } }, { home: fakeHome, env: {} });
-    writeFileSync(join(dir, ".agents", "toolkit.local.json"), JSON.stringify({ queue: { harness: "t3" } }));
+    const queue = { baseBranch: "v0.34", harness: "t3" };
+    mkdirSync(join(dir, ".agents"), { recursive: true });
+    writeFileSync(join(dir, ".agents", "toolkit.json"), JSON.stringify({ plugin: "rafistack", queue }));
 
-    const eff = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
-    assert.equal(eff.config.queue.harness, "t3");
-    assert.equal(eff.config.queue.model, "");
+    assert.deepEqual(applyToolkit(dir, { commands: { test: "npm test" } }).config.queue, queue);
+    assert.equal(resolveEffectiveConfig(dir, { home: fakeHome, env: {} }).config.commands.test, "npm test");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
@@ -339,22 +302,16 @@ test("applyGlobalConfig, applyLocalOverrides, and resolveEffectiveConfig layer m
             { harness: "claude", model: "opus", effort: "high" },
             { harness: "antigravity", model: "gemini-4-neon", effort: "high" },
           ],
-          queueGate: {
-            enabled: true,
-            reviewers: [{ harness: "antigravity", model: "gemini-4-neon", effort: "high" }],
-          },
         },
       },
       { home: fakeHome, env: {} },
     );
     assert.equal(g1.changed, true);
 
-    // Committed toolkit leaves queue.harness empty so developers can switch providers freely.
-    const proj = applyToolkit(
+    applyToolkit(
       dir,
       {
         tracker: { team: "GEL" },
-        queue: { baseBranch: "v0.17" },
         packages: {
           web: { path: "web", commands: { test: "npm --prefix web test" }, languageChecks: ["eslint"] },
           desktop: { path: "desktop", skip: "Requires prebuilt libwebrtc" },
@@ -362,28 +319,24 @@ test("applyGlobalConfig, applyLocalOverrides, and resolveEffectiveConfig layer m
       },
       { home: fakeHome, env: {} },
     );
-    assert.equal(proj.config.queue.harness, "");
-    assert.equal(proj.config.queue.baseBranch, "v0.17");
 
-    // Effective config inherits global worker and cross-provider queue review gate.
     const eff1 = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
-    assert.equal(eff1.config.queue.harness, "claude");
-    assert.equal(eff1.config.queue.model, "opus");
-    assert.equal(eff1.config.queue.effort, "high");
-    assert.equal(eff1.config.queue.baseBranch, "v0.17");
-    assert.equal(eff1.config.queue.review.mode, "cross-provider");
-    assert.equal(eff1.config.queue.review.reviewers[0].harness, "antigravity");
+    assert.equal(eff1.user.defaultHarness, "claude");
+    assert.equal(eff1.user.defaultModel, "opus");
+    assert.equal(eff1.user.defaultEffort, "high");
+    assert.equal(eff1.user.reviews.mode, "cross-provider");
+    assert.equal(eff1.user.reviews.interrogate[1].harness, "antigravity");
 
-    // Local override switches this checkout to Antigravity Neon without touching committed toolkit.json.
+    // A local override changes this checkout without touching committed toolkit.json.
     const loc = applyLocalOverrides(
       dir,
-      { queue: { harness: "antigravity", model: "gemini-4-neon" } },
+      { packages: { web: { ciOnly: ["test"] } } },
       { home: fakeHome, env: {} },
     );
     assert.equal(loc.changed, true);
     const eff2 = resolveEffectiveConfig(dir, { home: fakeHome, env: {} });
-    assert.equal(eff2.config.queue.harness, "antigravity");
-    assert.equal(eff2.config.queue.model, "gemini-4-neon");
+    assert.deepEqual(eff2.config.packages.web.ciOnly, ["test"]);
+    assert.equal(eff2.config.packages.web.commands.test, "npm --prefix web test");
 
     const badGlobal = validateGlobalConfig({
       defaultHarness: "nope",
@@ -925,25 +878,5 @@ test("applyGlobalConfig and syncPstackSheets preserve live and dangling symlinks
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
     rmSync(dotfilesDir, { recursive: true, force: true });
-  }
-});
-
-test("queue.mergeTrain is optional and needs a branch name and at least two PRs", () => {
-  const withTrain = (mergeTrain) => validateToolkitConfig({ ...DEFAULT_TOOLKIT, queue: { ...DEFAULT_TOOLKIT.queue, mergeTrain } });
-  assert.deepEqual(withTrain(undefined), []);
-  assert.deepEqual(withTrain({ branch: "chore/eng-9-merge-train", reference: "Part of ENG-9", maxPrs: 4 }), []);
-  assert.match(withTrain({ maxPrs: 4 }).join("\n"), /mergeTrain\.branch/);
-  assert.match(withTrain({ branch: "train", maxPrs: 1 }).join("\n"), /mergeTrain\.maxPrs/);
-});
-
-test("queue.review.maxFixRounds defaults to 3 and must be a non-negative integer", () => {
-  assert.equal(DEFAULT_TOOLKIT.queue.review.maxFixRounds, 3);
-  const zero = structuredClone(DEFAULT_TOOLKIT);
-  zero.queue.review.maxFixRounds = 0;
-  assert.deepEqual(validateToolkitConfig(zero), []);
-  for (const bad of [-1, 1.5, "3"]) {
-    const invalid = structuredClone(DEFAULT_TOOLKIT);
-    invalid.queue.review.maxFixRounds = bad;
-    assert.ok(validateToolkitConfig(invalid).some((e) => e.startsWith("queue.review.maxFixRounds")), String(bad));
   }
 });
