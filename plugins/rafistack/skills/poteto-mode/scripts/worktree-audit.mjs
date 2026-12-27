@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Read-only worktree prune audit. Classifies every git worktree by size, merge
-// state, uncommitted work, ignored files outside build and cache directories,
+// state, uncommitted work, edits that `git status` is told to overlook, ignored
+// files outside build and cache directories,
 // commits only its HEAD reflog reaches, remote/PR state, and the most recent chat that
 // operated in it, then prints a table sorted by size with a suggested bucket.
 // Never deletes anything; deletion stays a human-gated step in the playbook.
@@ -10,7 +11,8 @@
 // Without a transcripts path it scans every runtime's transcripts directory
 // that exists: Claude Code's projects under $CLAUDE_CONFIG_DIR, Codex's sessions
 // and archived_sessions under $CODEX_HOME, and Pi's sessions and pstack subagent
-// sessions under $PI_CODING_AGENT_DIR (defaults: ~/.claude, ~/.codex, ~/.pi/agent).
+// sessions under $PI_CODING_AGENT_DIR (defaults: ~/.claude, ~/.codex, ~/.pi/agent),
+// plus Copilot and session metadata from the local OpenCode 2 service.
 //
 // Compressed rollouts use native Zstd when it reads complete streams. Other
 // runtimes fall back to zstd on PATH. A decode failure makes the whole chat
@@ -19,14 +21,13 @@
 // Every probe yields a Fact, { known: true, value } or { known: false }. A hold
 // bucket needs only its own fact; `safe` needs every fact known.
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
-import { candidates, rethrowUnlessRemoved } from "../../reflect/scripts/find-transcript.mjs";
+import { candidates, invokedDirectly, rethrowUnlessRemoved } from "./shared/script-lib.mjs";
 
 const known = (value) => ({ known: true, value });
 const UNKNOWN = Object.freeze({ known: false });
@@ -56,7 +57,7 @@ export const DISPOSABLE = new Set([
 export function classify(facts) {
   const { locked, dirty, orphans, pr, recent, ancestry, head } = facts;
   if (locked.known && locked.value !== null) return "hold-locked";
-  if (dirty.known && dirty.value.wip > 0) return "hold-wip";
+  if (dirty.known && (dirty.value.wip > 0 || dirty.value.hidden > 0 || dirty.value.autostash > 0)) return "hold-wip";
   if (dirty.known && dirty.value.untracked > 0) return "hold-untracked";
   if (orphans.known && orphans.value > 0) return "hold-reflog";
   if (dirty.known && dirty.value.ignored > 0) return "hold-ignored";
@@ -96,6 +97,7 @@ export function defaultTranscriptRoots({
   copilotHome = process.env.COPILOT_HOME,
   home = homedir(),
   stat = statSync,
+  fallback = true,
 } = {}) {
   const claude = join(claudeConfigDir || join(home, ".claude"), "projects");
   const codex = codexHome || join(home, ".codex");
@@ -109,7 +111,67 @@ export function defaultTranscriptRoots({
         return !["ENOENT", "ENOTDIR"].includes(error.code);
       }
     });
-  return found.length ? found : [claude];
+  return found.length || !fallback ? found : [claude];
+}
+
+function runOpenCode(args, cwd) {
+  return execFileSync("opencode", args, {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10000,
+  });
+}
+
+const runOpenCodeApi = (path, cwd) => JSON.parse(runOpenCode(["api", "GET", path], cwd));
+
+// The list includes children and archived sessions unless filtered out. Use
+// the current Location, which changes on move, and never inspect message text.
+function openCodeChats(repo, spellings, api) {
+  const latest = new Map();
+  const byDirectory = new Map([...spellings].flatMap(([path, forms]) =>
+    forms.map((form) => [normalize(form), path])));
+  let location;
+  try {
+    // `opencode api` starts the background service if it is stopped.
+    if (api === runOpenCodeApi && !/^https?:\/\//.test(runOpenCode(["service", "status"], repo).trim())) {
+      return { latest, complete: false };
+    }
+    location = api(`/api/location?${new URLSearchParams({ "location[directory]": repo })}`, repo);
+  } catch (error) {
+    if (error.code === "ENOENT" && api === runOpenCodeApi && !process.env.OPENCODE_SESSION_ID) return null;
+    return { latest, complete: false };
+  }
+  const project = location?.project?.id;
+  if (typeof project !== "string" || !project || typeof location.directory !== "string" ||
+      normalize(location.directory) !== normalize(repo)) return { latest, complete: false };
+
+  let complete = true;
+  const seen = new Set();
+  let query = new URLSearchParams({ project, limit: "100" });
+  while (true) {
+    const page = probe(() => api(`/api/session?${query}`, repo));
+    if (!page.known || !Array.isArray(page.value?.data)) return { latest, complete: false };
+    for (const session of page.value.data) {
+      if (typeof session?.projectID === "string" && session.projectID !== project) continue;
+      const directory = session?.location?.directory;
+      const updated = session?.time?.updated;
+      if (session?.projectID !== project || typeof directory !== "string" || !isAbsolute(directory) ||
+          !Number.isFinite(updated) || updated <= 0 || updated > 8.64e15) {
+        complete = false;
+        continue;
+      }
+      // A session in a subdirectory holds every worktree it sits under, as a
+      // transcript that mentions a path below a worktree does.
+      for (let dir = resolve(directory); ; dir = dirname(dir)) {
+        const path = byDirectory.get(dir);
+        if (path) latest.set(path, Math.max(latest.get(path) ?? 0, updated / 1000));
+        if (dirname(dir) === dir) break;
+      }
+    }
+    const cursor = page.value.cursor?.next;
+    if (cursor === null) return { latest, complete };
+    if (typeof cursor !== "string" || !cursor || seen.has(cursor)) return { latest, complete: false };
+    seen.add(cursor);
+    query = new URLSearchParams({ cursor });
+  }
 }
 
 // APFS inode numbers pass 2^53, where two of them read as one number.
@@ -296,7 +358,73 @@ function dirtyState(path) {
       "git ls-files --others --ignored --exclude-standard --directory --no-empty-directory -z");
     ignored += nested.split("\0").filter((name) => name && keepIgnored(name)).length;
   }
-  return { wip: lines.length - untracked - ignoredLines.length, untracked, ignored };
+  let hidden = hiddenEdits(path);
+  let autostash = autostashes(path);
+  if (statSync(join(path, ".gitmodules"), { throwIfNoEntry: false })) {
+    const nested = git(path, "submodule", "foreach", "--quiet", "--recursive", "git rev-parse --show-toplevel");
+    for (const submodule of nested.split("\n").filter(Boolean)) {
+      hidden += hiddenEdits(submodule);
+      autostash += autostashes(submodule);
+    }
+  }
+  return { wip: lines.length - untracked - ignoredLines.length, untracked, ignored, hidden, autostash };
+}
+
+const gitInput = (cwd, input, ...args) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"], maxBuffer: Infinity });
+
+// One `git ls-files -v -s -z` record: tag, mode, blob, stage, then the path.
+const INDEX_ENTRY = /^(\S) (\d+) ([0-9a-f]+) \d\t([\s\S]+)$/;
+
+// `git status` reports nothing for an index entry flagged skip-worktree or
+// assume-unchanged, in a sparse checkout or out of one, and `git worktree
+// remove` then deletes the tree without asking for --force. Counts the flagged
+// entries whose file on disk differs from the index. A flagged entry with no
+// file on disk, as outside a sparse checkout's cone, holds nothing. Reads only:
+// the flags stay as the user set them.
+function hiddenEdits(path) {
+  const flagged = git(path, "ls-files", "-v", "-s", "-z").split("\0")
+    .map((entry) => INDEX_ENTRY.exec(entry))
+    // `S` is skip-worktree and a lowercase tag is assume-unchanged. A gitlink is the submodule's own tree.
+    .filter((entry) => entry && (entry[1] === "S" || entry[1] !== entry[1].toUpperCase()) && entry[2] !== "160000")
+    .map(([, , mode, sha, name]) => ({ mode, sha, name, stat: lstatSync(join(path, name), { throwIfNoEntry: false }) }))
+    .filter((entry) => entry.stat);
+  let hidden = 0;
+  const files = [];
+  for (const entry of flagged) {
+    if (entry.mode === "120000") {
+      // A checkout without symlink support holds the link's target as a file's text.
+      const full = join(path, entry.name);
+      const target = entry.stat.isSymbolicLink() ? readlinkSync(full) : entry.stat.isFile() ? readFileSync(full) : null;
+      if (target === null || gitInput(path, target, "hash-object", "--stdin", "--no-filters").trim() !== entry.sha) hidden += 1;
+    } else if (entry.stat.isFile()) files.push(entry);
+    else hidden += 1;
+  }
+  if (files.length === 0) return hidden;
+  // One path per line, so a name with a newline in it cannot be asked about.
+  if (files.some((entry) => entry.name.includes("\n"))) throw new Error("a flagged path contains a newline");
+  const hashes = gitInput(path, `${files.map((entry) => entry.name).join("\n")}\n`, "hash-object", "--stdin-paths").trim().split("\n");
+  if (hashes.length !== files.length) throw new Error("git hash-object answered for a different number of paths");
+  return hidden + files.filter((entry, index) => hashes[index] !== entry.sha).length;
+}
+
+// An interrupted `rebase --autostash` keeps the stashed edits as a commit named
+// only by a file in this worktree's git directory, and an interrupted
+// `merge --autostash` by the MERGE_AUTOSTASH ref, which the reftable backend
+// keeps in its tables rather than as a file. Status is clean while they wait.
+// Counts them.
+function autostashes(path) {
+  const stashes = ["rebase-merge/autostash", "rebase-apply/autostash"];
+  const files = git(path, "rev-parse", ...stashes.flatMap((name) => ["--git-path", name])).split("\n").filter(Boolean)
+    .filter((stash) => statSync(resolve(path, stash), { throwIfNoEntry: false })).length;
+  try {
+    git(path, "rev-parse", "--verify", "MERGE_AUTOSTASH");
+    return files + 1;
+  } catch (error) {
+    // rev-parse --verify exits 128 for a name that resolves to nothing.
+    if (error.status === 128) return files;
+    throw error;
+  }
 }
 
 // Counts commits that only this worktree's HEAD reflog reaches, which
@@ -343,9 +471,11 @@ function sizeKey(label) {
   return Number(match[1]) * 1024 ** (match[2] ? "KMGTPE".indexOf(match[2]) + 1 : 0);
 }
 
-function dirtyLabel({ wip, untracked, ignored }, orphans) {
+function dirtyLabel({ wip, untracked, ignored, hidden, autostash }, orphans) {
   return [
     wip > 0 && `wip:${wip}`,
+    hidden > 0 && `hidden:${hidden}`,
+    autostash > 0 && `autostash:${autostash}`,
     untracked > 0 && `untracked:${untracked}`,
     ignored > 0 && `ignored:${ignored}`,
     orphans.known && orphans.value > 0 && `reflog:${orphans.value}`,
@@ -358,7 +488,7 @@ function lockedLabel(locked) {
   return locked.replace(/\s+/g, " ").trim() || "locked";
 }
 
-function auditWorktree({ path, locked }, { repo, trunk, fetched, advertised, prs, chats, branchLogs, now }) {
+function auditWorktree({ path, locked }, { repo, trunk, fetched, advertised, prs, chats, openCodeIncomplete, branchLogs, now }) {
   const head = probe(() => git(path, "rev-parse", "HEAD"));
   const age = bind(head, () => probe(() => Math.trunc((now - Number(git(path, "log", "-1", "--format=%ct", "HEAD"))) / DAY)));
   const ancestry = bind(head, (sha) => probe(() => isAncestor(repo, sha, trunk)));
@@ -378,9 +508,10 @@ function auditWorktree({ path, locked }, { repo, trunk, fetched, advertised, prs
     // A branch can target several bases; a newer closed PR does not end an older open one.
     return known(matching.find((entry) => entry.state === "OPEN") ?? matching[0] ?? null);
   }));
-  const lastChat = chats.get(path);
-  const recent = bind(lastChat, (ts) => known(ts !== null && Math.trunc((now - ts) / DAY) <= RECENT_DAYS));
-  const bucket = classify({ trunk: fetched, head, age, ancestry, dirty, orphans, remote, pr, recent, locked: known(locked) });
+  const { latest, complete } = chats.get(path);
+  const recent = latest !== null && Math.trunc((now - latest) / DAY) <= RECENT_DAYS;
+  const recentFact = recent || complete ? known(recent) : UNKNOWN;
+  const bucket = classify({ trunk: fetched, head, age, ancestry, dirty, orphans, remote, pr, recent: recentFact, locked: known(locked) });
   return [
     size(path),
     age.known ? `${age.value}d` : "?",
@@ -388,7 +519,7 @@ function auditWorktree({ path, locked }, { repo, trunk, fetched, advertised, prs
     dirty.known ? dirtyLabel(dirty.value, orphans) : "unknown",
     remote.known ? remote.value : "unknown",
     pr.known && pr.value ? `#${pr.value.number}/${pr.value.state}` : "-",
-    lastChat.known && lastChat.value !== null ? new Date(lastChat.value * 1000).toISOString().slice(0, 10) : "-",
+    latest !== null ? new Date(latest * 1000).toISOString().slice(0, 10) : openCodeIncomplete ? "?" : "-",
     bucket,
     lockedLabel(locked),
     path,
@@ -400,6 +531,7 @@ function auditWorktree({ path, locked }, { repo, trunk, fetched, advertised, prs
 export function audit({
   repo,
   transcripts,
+  opencodeApi = transcripts === undefined ? runOpenCodeApi : undefined,
   gh = runGh,
   warn = (line) => console.error(line),
   now = Math.floor(Date.now() / 1000),
@@ -425,7 +557,7 @@ export function audit({
     return list;
   }, "gh pr list failed; PR column will be empty");
 
-  const worktrees = parseWorktrees(git(repo, "worktree", "list", "--porcelain", "-z")).slice(1);
+  const [primary, ...worktrees] = parseWorktrees(git(repo, "worktree", "list", "--porcelain", "-z"));
   const live = worktrees.filter((worktree) => !worktree.prunable).map((worktree) => worktree.path);
   // Worktrees share ancestors, so each directory's links are read once.
   const links = new Map();
@@ -434,28 +566,35 @@ export function audit({
     path,
     discover(() => pathSpellings(path, linksIn), `could not resolve the spellings of ${path}; LAST_CHAT column will be empty`),
   ]));
+  const knownSpellings = new Map([...spellings].filter(([, fact]) => fact.known).map(([path, fact]) => [path, fact.value]));
+  const nativeChats = opencodeApi && live.length ? openCodeChats(primary.path, knownSpellings, opencodeApi) : null;
+  const openCodeIncomplete = nativeChats?.complete === false;
+  if (openCodeIncomplete) warn("warn: OpenCode session metadata unavailable or incomplete; LAST_CHAT may be incomplete");
+  const roots = transcripts ?? defaultTranscriptRoots({ fallback: !nativeChats });
   const scanFailed = "transcript scan failed; LAST_CHAT column will be empty";
   const missing = discover(
-    () => transcripts.filter((root) => !statSync(root, { throwIfNoEntry: false })?.isDirectory()),
+    () => roots.filter((root) => !statSync(root, { throwIfNoEntry: false })?.isDirectory()),
     scanFailed,
   );
   // Every root must be readable: a chat the scan could not see might be recent.
-  const found = bind(missing, (roots) => {
-    for (const root of roots) warn(`warn: ${root} not found; LAST_CHAT column will be empty`);
-    if (roots.length) return UNKNOWN;
-    const knownSpellings = new Map([...spellings].filter(([, fact]) => fact.known).map(([path, fact]) => [path, fact.value]));
-    return discover(() => lastChats(transcripts, knownSpellings), scanFailed);
+  const found = bind(missing, (missingRoots) => {
+    for (const root of missingRoots) warn(`warn: ${root} not found; LAST_CHAT column will be empty`);
+    if (missingRoots.length) return UNKNOWN;
+    return discover(() => lastChats(roots, knownSpellings), scanFailed);
   });
-  const chats = new Map(live.map((path) => [
-    path,
-    bind(spellings.get(path), () => bind(found, (latest) => known(latest.get(path) ?? null))),
-  ]));
+  const chats = new Map(live.map((path) => {
+    const latest = Math.max(found.value?.get(path) ?? -Infinity, nativeChats?.latest.get(path) ?? -Infinity);
+    return [path, {
+      latest: latest === -Infinity ? null : latest,
+      complete: spellings.get(path).known && found.known && !openCodeIncomplete,
+    }];
+  }));
 
   const branchLogs = discover(
     () => new Set(git(repo, "rev-list", "--walk-reflogs", "--branches").split("\n").filter(Boolean)),
     "could not read branch reflogs; no worktree can reach safe",
   );
-  const context = { repo, trunk, fetched, advertised, prs, chats, branchLogs, now };
+  const context = { repo, trunk, fetched, advertised, prs, chats, openCodeIncomplete, branchLogs, now };
   const rows = worktrees.map((worktree) =>
     worktree.prunable
       ? ["-", "?", "-", "-", "-", "-", "-", "prunable", "-", worktree.path]
@@ -472,21 +611,11 @@ function main(argv) {
     console.error("not in a git repo; pass a repo path");
     return 1;
   }
-  const transcripts = transcriptsArgs.length ? transcriptsArgs : defaultTranscriptRoots();
+  const transcripts = transcriptsArgs.length ? transcriptsArgs : undefined;
   process.stdout.write(audit({ repo: repo.value, transcripts }));
   return 0;
 }
 
-// node leaves argv[1] unresolved and may set it to a non-file (`node -e ... arg`).
-function invokedDirectly() {
-  if (!process.argv[1]) return false;
-  try {
-    return fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
-  } catch {
-    return false;
-  }
-}
-
-if (invokedDirectly()) {
+if (invokedDirectly(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2));
 }

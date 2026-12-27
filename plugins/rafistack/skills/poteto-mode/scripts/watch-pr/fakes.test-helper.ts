@@ -14,6 +14,7 @@ import type {
   RollupPage,
 } from "./types.ts";
 import { parsePullRequest } from "./github.ts";
+import { headRuns } from "./rest-fixtures.test-helper.ts";
 import { parsePrNumber } from "./types.ts";
 
 export interface FakeReaderOptions {
@@ -25,6 +26,7 @@ export interface FakeReaderOptions {
   readonly threadPages?: readonly ReviewThreadPage[];
   readonly commitRollups?: readonly CommitRollup[];
   readonly unsettledSuites?: readonly SuiteCheck[];
+  readonly workflowRuns?: readonly unknown[]; // as REST lists them
   readonly openPullRequests?: readonly OpenPullRequest[];
   readonly defaultBranch?: string;
   readonly origin?: Repository | null;
@@ -158,6 +160,10 @@ export function fakeReader(
     async unsettledSuites(_requested, head, checksRead) {
       calls.push(`unsettledSuites:${head}:${checksRead}`);
       return { checks: options.unsettledSuites ?? [], queuedWithoutRuns: [] };
+    },
+    async workflowRunPages(_requested, head) {
+      calls.push(`workflowRunPages:${head}`);
+      return headRuns(head, options.workflowRuns ?? []);
     },
   };
 }

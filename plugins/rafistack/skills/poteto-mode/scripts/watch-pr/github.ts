@@ -1,18 +1,11 @@
-import {
-  parseSuiteRead,
-  suiteReadOf,
-  unsettledSuiteChecks,
-} from "./check-suites.ts";
-import { baseRefTargetOid, text } from "./landing.ts";
-import {
-  mergeWorkflowRunChecks,
-  resolveWorkflowRunChecks,
-} from "./workflow-runs.ts";
+import { readUnsettledSuites } from "./check-suites.ts";
+import { baseRefTargetOid, nonEmptyText } from "./landing.ts";
 import { spawn } from "node:child_process";
 import { DeadlineExceeded, type WatchDeadline } from "./deadline.ts";
 import { GRAPHQL_REFUSAL, WatcherQueryError } from "./query-error.ts";
 import type * as T from "./types.ts";
 import { nonEmpty, parsePrNumber } from "./types.ts";
+import { parseWorkflowRunPages } from "./workflow-runs.ts";
 export const REVIEW_THREADS_QUERY =
   "\nquery ReviewThreads($owner: String!, $repo: String!, $pr: Int!, $after: String) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      reviewThreads(first: 100, after: $after) {\n        pageInfo {\n          hasNextPage\n          endCursor\n        }\n        nodes {\n          id\n          isResolved\n          comments(first: 10) {\n            nodes {\n              body\n              createdAt\n              path\n              line\n              author { login }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
 export const PR_COMMIT_STATUS_QUERY =
@@ -34,7 +27,7 @@ export const PR_FACTS_QUERY = `query PullRequestFacts($owner: String!, $repo: St
   }
 }`;
 export const PR_CHECK_ROLLUP_QUERY =
-  "\nquery PrCheckRollup($owner: String!, $repo: String!, $pr: Int!, $after: String) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      commits(last: 1) {\n        nodes {\n          commit {\n            statusCheckRollup {\n              contexts(first: 100, after: $after) {\n                pageInfo {\n                  hasNextPage\n                  endCursor\n                }\n                nodes {\n                  __typename\n                  ... on CheckRun {\n                    name\n                    status\n                    conclusion\n                    detailsUrl\n                  }\n                  ... on StatusContext {\n                    context\n                    state\n                    targetUrl\n                  }\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
+  "\nquery PrCheckRollup($owner: String!, $repo: String!, $pr: Int!, $after: String) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      commits(last: 1) {\n        nodes {\n          commit {\n            statusCheckRollup {\n              contexts(first: 100, after: $after) {\n                pageInfo {\n                  hasNextPage\n                  endCursor\n                }\n                nodes {\n                  __typename\n                  ... on CheckRun {\n                    name\n                    status\n                    conclusion\n                    detailsUrl\n                    checkSuite {\n                      app {\n                        slug\n                      }\n                    }\n                  }\n                  ... on StatusContext {\n                    context\n                    state\n                    targetUrl\n                  }\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
 
 interface CommandResult {
   readonly code: number;
@@ -373,6 +366,16 @@ export function mapRollupNode(value: unknown): T.Check | null {
       return { ...details, link, kind: "skipped", reportedState: conclusion };
     if (conclusion === "ACTION_REQUIRED")
       return gateOr("failed", { ...details, link }, conclusion);
+    const suite =
+      typeof object.checkSuite === "object" && object.checkSuite !== null
+        ? (object.checkSuite as Record<string, unknown>)
+        : null;
+    const app =
+      suite !== null && typeof suite.app === "object" && suite.app !== null
+        ? (suite.app as Record<string, unknown>)
+        : null;
+    if (conclusion === "CANCELLED" && app?.slug === "github-actions")
+      return { ...details, link, kind: "failed", reportedState: "CANCELLED" };
     return { ...details, link, kind: "failed", reportedState: "FAILURE" };
   }
   const state =
@@ -521,9 +524,9 @@ export function parsePullRequest(
     ? {
         ...facts,
         state: facts.state,
-        headRefOid: text(facts.headRefOid, "headRefOid"),
-        baseRefName: text(facts.baseRefName, "baseRefName"),
-        baseRefOid: text(facts.baseRefOid, "baseRefOid"),
+        headRefOid: nonEmptyText(facts.headRefOid, "headRefOid"),
+        baseRefName: nonEmptyText(facts.baseRefName, "baseRefName"),
+        baseRefOid: nonEmptyText(facts.baseRefOid, "baseRefOid"),
       }
     : { ...facts, state: facts.state };
 }
@@ -547,7 +550,10 @@ function graphqlArgs(
 }
 
 export class GhGitHubReader implements T.GitHubReader {
-  constructor(private readonly deadline: WatchDeadline) {}
+  constructor(
+    private readonly deadline: WatchDeadline,
+    private readonly now: () => number = Date.now
+  ) {}
   private run(argv: readonly [string, ...string[]]): Promise<CommandResult> {
     return run(argv, this.deadline);
   }
@@ -751,19 +757,32 @@ export class GhGitHubReader implements T.GitHubReader {
       };
     });
   }
-  async unsettledSuites(
+  unsettledSuites(
     context: T.PrContext,
     head: string,
     checksRead: T.CheckRead["kind"],
     expectedApps: readonly string[]
   ): Promise<T.SuiteRead> {
-    const result = await this.run([
-      "gh",
-      "api",
-      "--paginate",
-      "--slurp",
-      `repos/${context.owner}/${context.repo}/commits/${head}/check-suites?per_page=100`,
-    ]);
+    return readUnsettledSuites({
+      slurp: (path, label) => this.slurp(path, label),
+      workflowRunPages: () => this.workflowRunPages(context, head),
+      now: this.now,
+      context,
+      head,
+      checksRead,
+      expectedApps,
+    });
+  }
+  async workflowRunPages(context: T.PrContext, head: string) {
+    const path = `repos/${context.owner}/${context.repo}/actions/runs?head_sha=${head}&per_page=100`;
+    return parseWorkflowRunPages(await this.slurp(path), head);
+  }
+  // gh before 2.48 has no --slurp, which every paginated REST read here uses.
+  private async slurp(
+    path: string,
+    label = `gh api --paginate --slurp ${path}`
+  ): Promise<unknown> {
+    const result = await this.run(["gh", "api", "--paginate", "--slurp", path]);
     if (
       result.code !== 0 &&
       firstLine(result.stderr) === "unknown flag: --slurp"
@@ -773,28 +792,9 @@ export class GhGitHubReader implements T.GitHubReader {
         retryable: false,
         detail: "gh api rejected --slurp. Upgrade GitHub CLI to 2.48 or later.",
       });
-    const parsed = parseSuiteRead(
-      commandJson(result, "gh api check-suites"),
-      head,
-      checksRead,
-      expectedApps
-    );
-    if (parsed.startupFailureSuites.length === 0) return suiteReadOf(parsed);
-    const workflowPages = await this.runJson([
-      "gh",
-      "api",
-      "--paginate",
-      "--slurp",
-      `repos/${context.owner}/${context.repo}/actions/runs?head_sha=${head}&per_page=100`,
-    ]);
-    return mergeWorkflowRunChecks(
-      parsed,
-      resolveWorkflowRunChecks(workflowPages, parsed, head)
-    );
+    return commandJson(result, label);
   }
 }
-
-export { unsettledSuiteChecks };
 export async function resolveChecks(
   reader: T.GitHubReader,
   context: T.PrContext

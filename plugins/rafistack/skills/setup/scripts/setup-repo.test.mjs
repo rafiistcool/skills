@@ -568,14 +568,16 @@ test("cross-provider sync normalizes Claude, validates Antigravity with session-
     assert.match(codexText, /^default effort: high$/m);
     assert.match(codexText, /^session hook: on$/m);
 
-    // With session hook: off preserved, session-start.sh agy returns empty JSON {}.
+    // With session hook: off preserved, session-start.sh agy leaves out the routing mandate and keeps the role lines.
     const offHook = spawnSync("sh", ["hooks/session-start.sh", "agy"], {
       cwd: PLUGIN_ROOT,
       env: { ...process.env, HOME: fakeHome, PSTACK_SESSION_HOOK: "" },
       encoding: "utf8",
     });
     assert.equal(offHook.status, 0, offHook.stderr);
-    assert.deepEqual(JSON.parse(offHook.stdout), {});
+    const offMsg = JSON.parse(offHook.stdout).injectSteps?.[0]?.systemMessage?.systemMessage;
+    assert.match(offMsg, /^bug-fix: pro$/m);
+    assert.doesNotMatch(offMsg, /poteto-mode/);
 
     // Explicitly setting sessionHook: "on" flips the Antigravity sheet back to on.
     const flipped = applyGlobalConfig({ sessionHook: "on" }, { home: fakeHome, env: {} });
