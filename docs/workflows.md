@@ -27,7 +27,7 @@ Find your current situation in the left column and run the matching workflow.
 | Check merged PRs and blockers | `/queue brief` | [Workflow 3: Autonomous queue](#workflow-3-autonomous-queue) |
 | Understand an unfamiliar subsystem | `/how`, `/why`, or `/teach` | [Workflow 4: Codebase onboarding](#workflow-4-codebase-onboarding) |
 | Recover context after stepping away | `/recall` | [Workflow 4: Codebase onboarding](#workflow-4-codebase-onboarding) |
-| Build a single feature, bug fix, or migration in chat | Describe the task (`poteto-mode` activates automatically) | [Workflow 5: Interactive engineering](#workflow-5-interactive-engineering) |
+| Build a single feature, bug fix, or migration in chat | Describe the task (`poteto-mode` activates for unclear bugs, performance, large, or risky work) | [Workflow 5: Interactive engineering](#workflow-5-interactive-engineering) |
 | Clean a branch, audit security, and land a PR | `/deslop`, `/no-comments`, `/thermos`, `/babysit` | [Workflow 6: PR polishing and CI](#workflow-6-pr-polishing-and-ci) |
 | Build an app test driver or formal model | `/create-verification-skill` or `/create-formal-verification-skill` | [Workflow 7: Verification and formal models](#workflow-7-verification-and-formal-models) |
 | Turn failed runs into permanent repo checks | `/debrief` | [Workflow 8: Debrief and documentation](#workflow-8-debrief-and-documentation) |
