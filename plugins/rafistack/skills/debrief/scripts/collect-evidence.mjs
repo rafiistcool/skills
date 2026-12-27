@@ -4,24 +4,9 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { QueueStore, resolveQueueStateDir } from "../../queue/scripts/state.mjs";
 import { detectRepo, resolveEffectiveConfig } from "../../setup/scripts/setup-repo.mjs";
 
 const ROOT_DOC_BLOAT_BYTES = 4096;
-const LOG_TAIL_LINES = 30;
-const LOG_TAIL_MAX_CHARS = 1800;
-
-function readTail(filePath, maxLines = LOG_TAIL_LINES, maxChars = LOG_TAIL_MAX_CHARS) {
-  if (!filePath || !existsSync(filePath)) return null;
-  try {
-    const raw = readFileSync(filePath, "utf8");
-    const lines = raw.split(/\r?\n/);
-    const sliced = lines.slice(-maxLines).join("\n").trim();
-    return sliced.length > maxChars ? sliced.slice(-maxChars) : sliced;
-  } catch {
-    return null;
-  }
-}
 
 function hasCiWorkflows(repoRoot) {
   for (const rel of [".github/workflows", ".forgejo/workflows", ".gitea/workflows"]) {
@@ -112,54 +97,11 @@ function collectGitFriction(repoRoot, { since = null, maxCommits = 30 } = {}) {
 
 export function collectDebriefEvidence(
   repoRoot,
-  { stateDir = null, since = null, maxCommits = 30, home, env } = {},
+  { since = null, maxCommits = 30, home, env } = {},
 ) {
   const detected = detectRepo(repoRoot, { home, env });
   const root = detected.repoRoot;
   const effective = resolveEffectiveConfig(root, { home, env });
-  const resolvedStateDir = resolveQueueStateDir(root, { home, env, stateDir });
-  const store = new QueueStore(resolvedStateDir, root);
-
-  const tickets = store.listTickets();
-  const failedCheckCounts = {};
-  const frictionTickets = [];
-  const summaryCounts = {
-    total: tickets.length,
-    merged: 0,
-    readyForHuman: 0,
-    needsHuman: 0,
-    retried: 0,
-    inFlight: 0,
-  };
-
-  for (const t of tickets) {
-    if (t.status === "merged") summaryCounts.merged++;
-    else if (t.status === "ready_for_human") summaryCounts.readyForHuman++;
-    else if (t.status === "needs_human") summaryCounts.needsHuman++;
-    else summaryCounts.inFlight++;
-
-    if (t.attempt > 1) summaryCounts.retried++;
-
-    const hadFriction = t.status === "needs_human" || t.attempt > 1 || Boolean(t.lastError);
-    if (hadFriction) {
-      if (t.lastFailedCheck) {
-        failedCheckCounts[t.lastFailedCheck] = (failedCheckCounts[t.lastFailedCheck] || 0) + 1;
-      }
-      frictionTickets.push({
-        id: t.id,
-        specId: t.specId,
-        title: t.title,
-        status: t.status,
-        attempt: t.attempt,
-        maxRetries: t.maxRetries,
-        prUrl: t.prUrl,
-        lastFailedCheck: t.lastFailedCheck,
-        lastError: t.lastError,
-        logPath: t.logPath,
-        logTail: readTail(t.logPath),
-      });
-    }
-  }
 
   const ciWorkflows = hasCiWorkflows(root);
   const rootAgentDocs = inspectRootAgentDocs(root);
@@ -195,20 +137,13 @@ export function collectDebriefEvidence(
   const gitFriction = collectGitFriction(root, { since, maxCommits });
 
   const hasEvidence =
-    frictionTickets.length > 0 ||
     guardrailGaps.length > 0 ||
     gitFriction.reverts.length > 0 ||
     gitFriction.fixCommits.length >= 2;
 
   return {
     repoRoot: root,
-    stateDir: resolvedStateDir,
     hasEvidence,
-    queue: {
-      counts: summaryCounts,
-      failedCheckCounts,
-      frictionTickets,
-    },
     repo: {
       hasToolkit: Boolean(effective.sources.project),
       gitHooks: detected.gitHooks,
@@ -225,7 +160,6 @@ export function collectDebriefEvidence(
 function parseArgs(argv) {
   const opts = {
     repo: process.cwd(),
-    stateDir: null,
     since: null,
     maxCommits: 30,
     help: false,
@@ -233,7 +167,6 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--repo") opts.repo = argv[++i];
-    else if (arg === "--state-dir") opts.stateDir = argv[++i];
     else if (arg === "--since") opts.since = argv[++i];
     else if (arg === "--max-commits") opts.maxCommits = Number(argv[++i]);
     else if (arg === "--help" || arg === "-h") opts.help = true;
@@ -244,11 +177,10 @@ function parseArgs(argv) {
 
 const USAGE = `Usage: node collect-evidence.mjs [options]
 
-Collect verifiable friction evidence from queue state, worker logs, repo guardrails, and recent git history.
+Collect verifiable friction evidence from repo guardrails and recent git history.
 
 Options:
   --repo <path>        Target repository path (defaults to current directory)
-  --state-dir <path>   Override queue state directory
   --since <spec>       Git log --since filter (e.g. "24 hours ago", "2026-12-01")
   --max-commits <n>    Maximum recent commits to inspect (default: 30)
   --help               Show this help
@@ -261,7 +193,6 @@ export function main(argv) {
     return 0;
   }
   const bundle = collectDebriefEvidence(opts.repo, {
-    stateDir: opts.stateDir,
     since: opts.since,
     maxCommits: opts.maxCommits,
   });

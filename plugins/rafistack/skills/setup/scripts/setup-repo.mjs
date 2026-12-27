@@ -19,11 +19,7 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "n
 import { fileURLToPath } from "node:url";
 
 export const VALID_PROVIDERS = new Set(["linear", "github", "local"]);
-export const VALID_MERGE_LEVELS = new Set(["A", "B", "C"]);
 export const VALID_HARNESSES = new Set(["antigravity", "claude", "codex"]);
-// `t3` runs queue workers and reviewers as T3 Code threads. It is no pstack runtime,
-// so it is valid only for the queue harness and the queue review gate.
-export const QUEUE_HARNESSES = new Set([...VALID_HARNESSES, "t3"]);
 export const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 export const VALID_REVIEW_MODES = new Set(["none", "single", "cross-provider", "panel"]);
 export const VALID_SESSION_HOOKS = new Set(["on", "off"]);
@@ -93,27 +89,6 @@ export const DEFAULT_TOOLKIT = Object.freeze({
       blocked: "needs-human",
     },
   },
-  queue: {
-    baseBranch: "",
-    maxConcurrentSpecs: 1,
-    maxConcurrentTickets: 5,
-    defaultMergeLevel: "B",
-    harness: "",
-    model: "",
-    effort: "",
-    review: {
-      mode: "none",
-      reviewers: [],
-      // Rounds in which the worker thread fixes review findings before the ticket escalates.
-      maxFixRounds: 3,
-    },
-    branch: {
-      template: "rafistack/{id}",
-      types: {},
-      defaultType: "feature",
-    },
-    prReference: "",
-  },
   commands: {
     test: "",
     testFast: "",
@@ -141,10 +116,6 @@ export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
     interrogate: [],
     thermos: [],
     arena: [],
-    queueGate: {
-      enabled: false,
-      reviewers: [],
-    },
   },
   modelOverrides: {},
 });
@@ -154,32 +125,6 @@ const TOOLKIT_REL = ".agents/toolkit.json";
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
-}
-
-function validateBranchConfig(branch, errors) {
-  if (!isPlainObject(branch)) {
-    errors.push("queue.branch must be an object");
-    return;
-  }
-  if (branch.template !== undefined) {
-    if (typeof branch.template !== "string" || !branch.template.includes("{id}")) {
-      errors.push("queue.branch.template must be a string containing {id}");
-    }
-  }
-  if (branch.types !== undefined) {
-    if (!isPlainObject(branch.types)) {
-      errors.push("queue.branch.types must map label names to branch types");
-    } else {
-      for (const [label, type] of Object.entries(branch.types)) {
-        if (typeof type !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(type)) {
-          errors.push(`queue.branch.types.${label} must be a lowercase branch type`);
-        }
-      }
-    }
-  }
-  if (branch.defaultType !== undefined && (typeof branch.defaultType !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(branch.defaultType))) {
-    errors.push("queue.branch.defaultType must be a lowercase branch type");
-  }
 }
 
 function isPlainObject(value) {
@@ -235,7 +180,7 @@ const ANTIGRAVITY_DEFAULTS = Object.freeze({
 });
 
 const CROSS_PROVIDER_WHY =
-  "Independent model families give /interrogate, /arena cross-judging, and reviews.queueGate real signal instead of one model grading itself.";
+  "Independent model families give /interrogate and /arena cross-judging real signal instead of one model grading itself.";
 
 function resolveTierSet(rawTiers, fallbackTiers) {
   const source = isPlainObject(rawTiers) ? rawTiers : {};
@@ -850,22 +795,20 @@ export function deepMerge(base, patch) {
   return out;
 }
 
-function validateModelTarget(target, path, errors, { requireHarness = false, harnesses = VALID_HARNESSES } = {}) {
+function validateModelTarget(target, path, errors, { requireHarness = false } = {}) {
   if (!isPlainObject(target)) {
     errors.push(`${path} must be an object`);
     return;
   }
   if (requireHarness) {
-    if (!harnesses.has(target.harness)) {
-      errors.push(`${path}.harness must be one of ${[...harnesses].join(", ")}`);
+    if (!VALID_HARNESSES.has(target.harness)) {
+      errors.push(`${path}.harness must be one of ${[...VALID_HARNESSES].join(", ")}`);
     }
-  } else if (target.harness !== undefined && target.harness !== "" && !harnesses.has(target.harness)) {
-    errors.push(`${path}.harness must be empty or one of ${[...harnesses].join(", ")}`);
+  } else if (target.harness !== undefined && target.harness !== "" && !VALID_HARNESSES.has(target.harness)) {
+    errors.push(`${path}.harness must be empty or one of ${[...VALID_HARNESSES].join(", ")}`);
   }
   if (target.model !== undefined && typeof target.model !== "string") {
     errors.push(`${path}.model must be a string`);
-  } else if (target.harness === "t3") {
-    validateT3Model(target.model, `${path}.model`, errors);
   }
   if (target.effort !== undefined && target.effort !== "" && !VALID_EFFORTS.has(target.effort)) {
     errors.push(`${path}.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
@@ -875,22 +818,14 @@ function validateModelTarget(target, path, errors, { requireHarness = false, har
   }
 }
 
-function validateReviewerList(list, path, errors, { harnesses = VALID_HARNESSES } = {}) {
+function validateReviewerList(list, path, errors) {
   if (!Array.isArray(list)) {
     errors.push(`${path} must be an array`);
     return;
   }
   list.forEach((entry, idx) => {
-    validateModelTarget(entry, `${path}[${idx}]`, errors, { requireHarness: true, harnesses });
+    validateModelTarget(entry, `${path}[${idx}]`, errors, { requireHarness: true });
   });
-}
-
-function validateT3Model(model, path, errors) {
-  if (model === undefined || model === "") return;
-  const slash = model.indexOf("/");
-  if (slash <= 0 || slash === model.length - 1) {
-    errors.push(`${path} must be empty or <provider>/<model> for the t3 harness (e.g. claudeAgent/claude-opus-5-5)`);
-  }
 }
 
 function validateCiOnlyList(list, path, errors) {
@@ -931,74 +866,6 @@ export function validateToolkitConfig(config) {
       }
       if (typeof config.tracker.labels.blocked !== "string" || !config.tracker.labels.blocked.trim()) {
         errors.push("tracker.labels.blocked must be a non-empty string");
-      }
-    }
-  }
-
-  if (!isPlainObject(config.queue)) {
-    errors.push("queue must be an object");
-  } else {
-    if (config.queue.baseBranch !== undefined && typeof config.queue.baseBranch !== "string") {
-      errors.push("queue.baseBranch must be a string");
-    }
-    if (!Number.isInteger(config.queue.maxConcurrentSpecs) || config.queue.maxConcurrentSpecs < 1) {
-      errors.push("queue.maxConcurrentSpecs must be an integer >= 1");
-    }
-    if (!Number.isInteger(config.queue.maxConcurrentTickets) || config.queue.maxConcurrentTickets < 1) {
-      errors.push("queue.maxConcurrentTickets must be an integer >= 1");
-    }
-    if (!VALID_MERGE_LEVELS.has(config.queue.defaultMergeLevel)) {
-      errors.push(`queue.defaultMergeLevel must be one of ${[...VALID_MERGE_LEVELS].join(", ")}`);
-    }
-    if (config.queue.harness !== "" && !QUEUE_HARNESSES.has(config.queue.harness)) {
-      errors.push(`queue.harness must be empty or one of ${[...QUEUE_HARNESSES].join(", ")}`);
-    }
-    if (config.queue.model !== undefined && typeof config.queue.model !== "string") {
-      errors.push("queue.model must be a string");
-    } else if (config.queue.harness === "t3") {
-      validateT3Model(config.queue.model, "queue.model", errors);
-    }
-    if (config.queue.effort !== undefined && config.queue.effort !== "" && !VALID_EFFORTS.has(config.queue.effort)) {
-      errors.push(`queue.effort must be empty or one of ${[...VALID_EFFORTS].join(", ")}`);
-    }
-    if (config.queue.branch !== undefined) {
-      validateBranchConfig(config.queue.branch, errors);
-    }
-    if (config.queue.prReference !== undefined && typeof config.queue.prReference !== "string") {
-      errors.push("queue.prReference must be a string");
-    }
-    if (config.queue.mergeTrain !== undefined) {
-      const { mergeTrain } = config.queue;
-      if (!isPlainObject(mergeTrain)) {
-        errors.push("queue.mergeTrain must be an object");
-      } else {
-        if (typeof mergeTrain.branch !== "string" || mergeTrain.branch === "") {
-          errors.push("queue.mergeTrain.branch must be a branch name; the queue appends a suffix per train");
-        }
-        if (mergeTrain.maxPrs !== undefined && !(Number.isInteger(mergeTrain.maxPrs) && mergeTrain.maxPrs >= 2)) {
-          errors.push("queue.mergeTrain.maxPrs must be an integer >= 2");
-        }
-        if (mergeTrain.reference !== undefined && typeof mergeTrain.reference !== "string") {
-          errors.push("queue.mergeTrain.reference must be a string");
-        }
-      }
-    }
-    if (config.queue.review !== undefined) {
-      if (!isPlainObject(config.queue.review)) {
-        errors.push("queue.review must be an object");
-      } else {
-        if (config.queue.review.mode !== undefined && !VALID_REVIEW_MODES.has(config.queue.review.mode)) {
-          errors.push(`queue.review.mode must be one of ${[...VALID_REVIEW_MODES].join(", ")}`);
-        }
-        if (config.queue.review.reviewers !== undefined) {
-          validateReviewerList(config.queue.review.reviewers, "queue.review.reviewers", errors, {
-            harnesses: QUEUE_HARNESSES,
-          });
-        }
-        const rounds = config.queue.review.maxFixRounds;
-        if (rounds !== undefined && !(Number.isInteger(rounds) && rounds >= 0)) {
-          errors.push("queue.review.maxFixRounds must be a non-negative integer");
-        }
       }
     }
   }
@@ -1118,20 +985,6 @@ export function validateGlobalConfig(config) {
       for (const panel of ["default", "interrogate", "thermos", "arena"]) {
         if (config.reviews[panel] !== undefined) {
           validateReviewerList(config.reviews[panel], `reviews.${panel}`, errors);
-        }
-      }
-      if (config.reviews.queueGate !== undefined) {
-        if (!isPlainObject(config.reviews.queueGate)) {
-          errors.push("reviews.queueGate must be an object");
-        } else {
-          if (config.reviews.queueGate.enabled !== undefined && typeof config.reviews.queueGate.enabled !== "boolean") {
-            errors.push("reviews.queueGate.enabled must be a boolean");
-          }
-          if (config.reviews.queueGate.reviewers !== undefined) {
-            validateReviewerList(config.reviews.queueGate.reviewers, "reviews.queueGate.reviewers", errors, {
-              harnesses: QUEUE_HARNESSES,
-            });
-          }
         }
       }
     }
@@ -1395,14 +1248,6 @@ function collectReferencedRuntimes(globalConfig) {
         }
       }
     }
-    const gateList = globalConfig.reviews.queueGate?.reviewers;
-    if (Array.isArray(gateList)) {
-      for (const entry of gateList) {
-        if (isPlainObject(entry) && VALID_HARNESSES.has(entry.harness)) {
-          referenced.add(entry.harness);
-        }
-      }
-    }
   }
   return referenced;
 }
@@ -1653,7 +1498,6 @@ export function applyToolkit(
   }
 
   // Merge order: schema defaults <- existing toolkit.json (preserves manual edits) <- explicit patch.
-  // Keep queue.harness empty by default in committed toolkit.json so developers can switch providers freely.
   const merged = deepMerge(deepMerge(clone(DEFAULT_TOOLKIT), existing.data || {}), patch || {});
   const errors = validateToolkitConfig(merged);
   if (errors.length) {
@@ -1797,34 +1641,6 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
   const base = clone(DEFAULT_TOOLKIT);
   const merged = deepMerge(deepMerge(base, toolkitCfg.data || {}), localCfg.data || {});
 
-  // Apply machine-local runtime defaults wherever the project/local files left them unset.
-  if (!merged.queue.harness) {
-    merged.queue.harness = resolvedGlobal.defaultHarness || "antigravity";
-  }
-  // defaultModel names a model of a pstack runtime; an empty t3 model means the T3 project default.
-  if (!merged.queue.model && resolvedGlobal.defaultModel && merged.queue.harness !== "t3") {
-    merged.queue.model = resolvedGlobal.defaultModel;
-  }
-  if (!merged.queue.effort && resolvedGlobal.defaultEffort) {
-    merged.queue.effort = resolvedGlobal.defaultEffort;
-  }
-
-  const projectSetReview =
-    (toolkitCfg.data?.queue?.review && toolkitCfg.data.queue.review.mode && toolkitCfg.data.queue.review.mode !== "none") ||
-    (localCfg.data?.queue?.review && localCfg.data.queue.review.mode !== undefined);
-  if (
-    !projectSetReview &&
-    resolvedGlobal.reviews?.queueGate?.enabled &&
-    Array.isArray(resolvedGlobal.reviews.queueGate.reviewers) &&
-    resolvedGlobal.reviews.queueGate.reviewers.length > 0
-  ) {
-    merged.queue.review = {
-      ...merged.queue.review,
-      mode: resolvedGlobal.reviews.mode !== "none" ? resolvedGlobal.reviews.mode : "cross-provider",
-      reviewers: clone(resolvedGlobal.reviews.queueGate.reviewers),
-    };
-  }
-
   const errors = validateToolkitConfig(merged);
   if (errors.length) {
     throw new Error(`Invalid effective toolkit config:\n- ${errors.join("\n- ")}`);
@@ -1839,7 +1655,7 @@ export function resolveEffectiveConfig(repoRoot, { home = homedir(), env = proce
     },
     user: {
       language: resolvedGlobal.language || "en",
-      defaultHarness: resolvedGlobal.defaultHarness || merged.queue.harness,
+      defaultHarness: resolvedGlobal.defaultHarness || "antigravity",
       defaultModel: resolvedGlobal.defaultModel || "",
       defaultEffort: resolvedGlobal.defaultEffort || "",
       sessionHook: resolvedGlobal.sessionHook || "on",

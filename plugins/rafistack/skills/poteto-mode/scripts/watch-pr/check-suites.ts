@@ -1,6 +1,18 @@
 import { isRecord, missing } from "./query-error.ts";
-import { text } from "./landing.ts";
-import type { CheckRead, SuiteApp, SuiteCheck, SuiteRead } from "./types.ts";
+import { nonEmptyText } from "./landing.ts";
+import type {
+  CheckRead,
+  PrContext,
+  SuiteApp,
+  SuiteCheck,
+  SuiteRead,
+} from "./types.ts";
+import {
+  agentSuiteIds,
+  mergeWorkflowRunChecks,
+  resolveWorkflowRunChecks,
+  type HeadRuns,
+} from "./workflow-runs.ts";
 
 export interface ActionsSuiteEvidence {
   readonly id: number;
@@ -13,6 +25,7 @@ export interface StartupFailureSuite {
   readonly rawId: unknown;
   readonly latestCheckRunsCount: number | null;
   readonly rawRunsCount: unknown;
+  readonly rawUpdatedAt: unknown;
 }
 
 export interface SuiteCheckEntry {
@@ -20,11 +33,77 @@ export interface SuiteCheckEntry {
   readonly check: SuiteCheck;
 }
 
+export interface RunningActionsSuite {
+  readonly id: number;
+  readonly status: string;
+}
+
 export interface ParsedSuiteRead {
   readonly entries: readonly SuiteCheckEntry[];
   readonly queuedWithoutRuns: readonly SuiteApp[];
   readonly actionsSuites: ReadonlyMap<number, ActionsSuiteEvidence>;
   readonly startupFailureSuites: readonly StartupFailureSuite[];
+  /** Unfinished Actions suites with runs beside reported checks. */
+  readonly runningActionsSuites: readonly RunningActionsSuite[];
+}
+
+// Between two jobs of a workflow run, gh can list only passed jobs while the
+// run's suite is unfinished. The next job was created at most 11 s after the
+// job it waited on finished, over 158 such jobs on grafana, n8n and pytorch
+// (2026-12-04). GitHub can also
+// leave a suite unfinished long after its last run: on 8 such suites the
+// newest run had finished 6 to 116 days before.
+export const BETWEEN_JOBS_MS = 120_000;
+
+// A suite is still pending while its newest finish, or the start of a run
+// still going, falls within BETWEEN_JOBS_MS. A queued run gets started_at
+// when it is created. A suite with no finished run counts only while some
+// run has not started, such as a queued run or one held by an environment or
+// a concurrency group: the first jobs of a new or re-run workflow, created
+// between the two reads. Once every run has started, status cannot tell that
+// race from Copilot's code review, which gh does not list either, so such a
+// suite is left out. Copilot's job also starts queued, so the reader drops
+// its suite by workflow path. now is the local clock against GitHub's
+// timestamps: a clock fast by more than BETWEEN_JOBS_MS reads every such
+// suite clean, and a slow one holds a stuck suite pending that much longer.
+export function betweenJobsCheck(
+  suite: RunningActionsSuite,
+  pages: unknown,
+  now: number
+): SuiteCheck | null {
+  if (!Array.isArray(pages)) missing("check run pages", pages);
+  let finished = false;
+  let unstarted = false;
+  let newest = -Infinity;
+  for (const page of pages) {
+    if (!isRecord(page) || !Array.isArray(page.check_runs))
+      missing("check_runs", page);
+    for (const run of page.check_runs) {
+      if (!isRecord(run)) missing("check run", run);
+      const status = nonEmptyText(run.status, "check run.status").toLowerCase();
+      const done = status === "completed";
+      finished ||= done;
+      unstarted ||= !done && status !== "in_progress";
+      const field = done ? "completed_at" : "started_at";
+      const at = nonEmptyText(
+        run[field],
+        `check run.${field} of ${done ? "a completed" : "an unfinished"} run`
+      );
+      const time = Date.parse(at);
+      if (!Number.isFinite(time)) missing(`check run.${field}`, at);
+      newest = Math.max(newest, time);
+    }
+  }
+  if ((!finished && !unstarted) || now - newest > BETWEEN_JOBS_MS) return null;
+  return {
+    kind: "pending",
+    source: "check-suites",
+    name: "GitHub Actions check suite",
+    reportedState: suite.status.toUpperCase(),
+    description: "has not finished",
+    link: "",
+    workflow: "",
+  };
 }
 
 function positiveInteger(value: unknown): number | null {
@@ -105,6 +184,7 @@ export function parseSuiteRead(
   const queuedWithoutRuns: SuiteApp[] = [];
   const actionsSuites = new Map<number, ActionsSuiteEvidence>();
   const startupFailureSuites: StartupFailureSuite[] = [];
+  const runningActionsSuites: RunningActionsSuite[] = [];
   for (const page of pages) {
     if (!isRecord(page)) missing("check_suites", page);
     if (!("check_suites" in page)) missing("check_suites");
@@ -145,13 +225,26 @@ export function parseSuiteRead(
                   ? value.conclusion.toLowerCase()
                   : null,
             });
+          if (
+            isActions &&
+            suiteId !== null &&
+            typeof value.status === "string" &&
+            value.status.toLowerCase() !== "completed"
+          )
+            runningActionsSuites.push({
+              id: suiteId,
+              status: value.status.toLowerCase(),
+            });
           continue;
         }
       }
-      const status = text(value.status, "check suite.status").toLowerCase();
+      const status = nonEmptyText(
+        value.status,
+        "check suite.status"
+      ).toLowerCase();
       const conclusion =
         status === "completed"
-          ? text(
+          ? nonEmptyText(
               value.conclusion,
               "check suite.conclusion of a completed suite"
             ).toLowerCase()
@@ -170,6 +263,7 @@ export function parseSuiteRead(
             rawId: value.id,
             latestCheckRunsCount: runs,
             rawRunsCount: value.latest_check_runs_count,
+            rawUpdatedAt: value.updated_at,
           });
       }
       const check = classifySuite(
@@ -183,7 +277,13 @@ export function parseSuiteRead(
       else if (check !== null) entries.push({ suiteId, check });
     }
   }
-  return { entries, queuedWithoutRuns, actionsSuites, startupFailureSuites };
+  return {
+    entries,
+    queuedWithoutRuns,
+    actionsSuites,
+    startupFailureSuites,
+    runningActionsSuites,
+  };
 }
 
 export function unsettledSuiteChecks(
@@ -200,4 +300,55 @@ export function suiteReadOf(parsed: ParsedSuiteRead): SuiteRead {
     checks: parsed.entries.map((entry) => entry.check),
     queuedWithoutRuns: parsed.queuedWithoutRuns,
   };
+}
+
+export async function readUnsettledSuites(args: {
+  /** Every page of a REST list, parsed. `label` names the read in an error. */
+  readonly slurp: (path: string, label?: string) => Promise<unknown>;
+  readonly workflowRunPages: () => Promise<HeadRuns>;
+  readonly now: () => number;
+  readonly context: PrContext;
+  readonly head: string;
+  readonly checksRead: CheckRead["kind"];
+  readonly expectedApps: readonly string[];
+}): Promise<SuiteRead> {
+  const { slurp, workflowRunPages, head } = args;
+  const repo = `repos/${args.context.owner}/${args.context.repo}`;
+  const read = parseSuiteRead(
+    await slurp(
+      `${repo}/commits/${head}/check-suites?per_page=100`,
+      "gh api check-suites"
+    ),
+    head,
+    args.checksRead,
+    args.expectedApps
+  );
+  const betweenJobs: SuiteCheckEntry[] = [];
+  for (const suite of read.runningActionsSuites) {
+    const check = betweenJobsCheck(
+      suite,
+      await slurp(
+        `${repo}/check-suites/${suite.id}/check-runs?filter=latest&per_page=100`
+      ),
+      args.now()
+    );
+    if (check !== null) betweenJobs.push({ suiteId: suite.id, check });
+  }
+  // gh does not list Copilot's code review, whose job starts queued.
+  let headRuns = betweenJobs.length > 0 ? await workflowRunPages() : null;
+  const agents: ReadonlySet<number | null> =
+    headRuns === null ? new Set() : agentSuiteIds(headRuns);
+  const parsed = {
+    ...read,
+    entries: [
+      ...read.entries,
+      ...betweenJobs.filter((entry) => !agents.has(entry.suiteId)),
+    ],
+  };
+  if (parsed.startupFailureSuites.length === 0) return suiteReadOf(parsed);
+  headRuns ??= await workflowRunPages();
+  return mergeWorkflowRunChecks(
+    parsed,
+    resolveWorkflowRunChecks(headRuns, parsed, args.now())
+  );
 }
