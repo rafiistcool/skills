@@ -10,7 +10,7 @@ Where a skill runs a script under the installed plugin, as `<plugin>/skills/<nam
 | --- | --- |
 | Read (`Read`), write (`Write`), edit (`Edit`), search (`Grep` / `Glob`), shell (`Bash`) | `read`, `write`, `edit`, `grep`, `glob`, `bash` |
 | Invoke the `Skill` tool | Read the skill's URL: `skill://pstack/<name>` when OMP lists `pstack/<name>`, else `skill://<name>` |
-| Dispatch the `Agent` tool (`subagent_type`, `general-purpose`, `pstack:poteto-agent`) | Use `task` and its advertised agent roster; include the poteto-mode instructions in the brief |
+| Dispatch the `Agent` tool (`subagent_type`, `general-purpose`, `pstack:poteto-agent`, `pstack:comment-sicko`) | Use `task` and its advertised agent roster; include the poteto-mode instructions in the brief. For `pstack:comment-sicko`, tell the agent instead to read poteto-mode's URL followed by `/references/agents/comment-sicko.md` in full first |
 | Background dispatch (`run_in_background`) | Follow the active `task` schema; use `wait` for its result |
 | Read-only child (`readonly`) | Select an available read-only agent, or explicitly prohibit writes in its brief |
 | Isolated writer (`isolation: "worktree"`) | Use the active `task` schema or create separate worktrees before parallel writes |
@@ -20,7 +20,8 @@ Where a skill runs a script under the installed plugin, as `<plugin>/skills/<nam
 | `plugin-dev:skill-development` | Use it only if available; otherwise report the missing authoring companion |
 | `CLAUDE.md` / `.claude/skills` | Follow OMP's discovered context files and skill catalog; do not install pstack skills into a standalone directory |
 | `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects` transcripts | Use OMP session history and the paths or internal URLs exposed by the active session |
-| `loop` | Use OMP's interactive `/loop` when available |
+| `loop` | Use OMP's interactive `/loop` when available. Only the user can start it, so count the session as unable to wake itself. |
+| Locate the Autopilot program store (`~/.claude/orchestrate/<slug>/`) | Use `pstack/orchestrate/<slug>/` under the Git common directory that [Resume storage](resume-storage.md) uses, for both the objective and the decision trail, so linked worktrees share the same store. |
 
 OMP provides its own subagent roster and model selection. Use the agents and model options listed by the active `task` tool. Map a review panel to separate task items. Do not pass Claude-specific `subagent_type` or model aliases. Follow the active OMP tool schema for effort. A task result is evidence; inspect the actual artifact before reporting it as complete.
 
@@ -34,7 +35,7 @@ Use the OMP session's available browser or project verification tools to drive a
 
 ## Model names
 
-OMP uses its own model selection; without a pstack sheet, use the runtime's defaults. The global `~/.omp/pstack-models.md` is shared across OMP profiles; `session hook: off` there disables main-session routing while retaining the subagent mapping. Configure models only when the user asks. List available chat models with `omp models --kind chat` and inspect the active OMP configuration with `omp config`. Ask which available models the user wants for routine, worker and demanding roles. Configure OMP's own `modelRoles` and `task.agentModelOverrides` through its configuration interface, preserving unrelated settings. Use only models listed by the active installation; do not copy Claude model aliases into OMP. If the available agent roster cannot select distinct models for a requested panel, report that limitation.
+OMP uses its own model selection; without a pstack sheet, use the runtime's defaults. The global `~/.omp/pstack-models.md` is shared across OMP profiles; `session hook: off` there disables main-session routing while retaining the subagent mapping. Configure models only when the user asks. List available chat models with `omp models --kind chat` and inspect the active OMP configuration with `omp config`. Ask which available models the user wants for routine, worker and demanding roles. Configure OMP's own `modelRoles` and `task.agentModelOverrides` through its configuration interface, preserving unrelated settings. When `task.perCallModel` is on and `poteto-agent` has no `task.agentModelOverrides` entry, pass the role's selector from the sheet as `model` on each `poteto-agent` item, or this session's own model for a role the sheet does not name; there a `poteto-agent` item with no `model` is refused when the sheet saves concrete models. An agent with a `task.agentModelOverrides` entry is dispatched without `model`. Use only models listed by the active installation; do not copy Claude model aliases into OMP. If the available agent roster cannot select distinct models for a requested panel, report that limitation.
 
 ## Per-skill notes
 
