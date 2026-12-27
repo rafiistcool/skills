@@ -3,11 +3,11 @@ You have rafistack (bundling pstack).
 
 Read the `poteto-mode` skill's `SKILL.md` in full with `read_file` and follow its instructions when a task meets any of these:
 
-- it touches more than one file, or changes a signature other files call
-- it involves a design or architecture choice
 - it is a bug whose cause is not yet known, or a performance issue
+- it is a large feature or refactor, or involves a design or architecture choice that would be costly to undo
+- it is risky: it changes security, stored data, a migration, or an interface that code outside this repository uses
 
-It routes to the right pstack skill from there. For smaller tasks, such as a contained change to one file with an obvious test, a question, or a one-line edit, work directly and verify on the real artifact.
+It routes to the right pstack skill from there. For everything else, such as a question or a clear change with an obvious way to check it, even across several files, work directly and verify on the real artifact.
 
 When the intent is already specific, enter that skill directly: `tdd`, `architect`, `how`, `why`, `arena`, `interrogate`.
 

@@ -143,7 +143,7 @@
       "source": "mattpocock/skills",
       "upstreamPath": "skills/productivity/grilling",
       "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
-      "modified": false
+      "modified": true
     },
     "handoff": {
       "source": "mattpocock/skills",
@@ -161,7 +161,7 @@
       "source": "mattpocock/skills",
       "upstreamPath": "skills/engineering/improve-codebase-architecture",
       "commit": "1f8d61cb8488f474a657391d7d7bdb78a36642d7",
-      "modified": false
+      "modified": true
     },
     "in-your-own-words": {
       "source": "pstack-claude",
